@@ -1,6 +1,6 @@
 [package]
 name = "http-ws"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 license = "Apache-2.0"
 description = "websocket for http crate type"
@@ -14,22 +14,27 @@ workspace = true
 
 [features]
 default = []
-stream = ["pin-project-lite", "tokio/sync"]
+stream = ["dep:futures-core", "dep:pin-project-lite", "tokio/sync"]
 
 [dependencies]
 bytes = { workspace = true }
-futures-core = { workspace = true, default-features = false }
 getrandom = { workspace = true }
 http = { workspace = true }
 tracing = { workspace = true }
 
-# stream feature
+# optional features
+futures-core = { workspace = true, default-features = false, optional = true }
 pin-project-lite = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "net", "rt", "time"] }
 futures-util = { workspace = true }
+
+[[bench]]
+name = "codec"
+harness = false
 
 [package.metadata.docs.rs]
 all-features = true

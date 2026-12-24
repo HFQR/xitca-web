@@ -1183,9 +1183,10 @@ dependencies = [
 
 [[package]]
 name = "http-ws"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "bytes",
+ "criterion",
  "futures-core",
  "futures-util",
  "getrandom 0.4.3",

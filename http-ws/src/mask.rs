@@ -1,48 +1,50 @@
-//! Copy from [tungstenite-rs](https://github.com/snapview/tungstenite-rs)
+//! Safe WebSocket payload masking and single-pass fused copy+mask.
 
-/// Mask/unmask a frame.
+use core::mem::MaybeUninit;
+
+/// Mask/unmask a frame payload in-place.
 #[inline]
 pub fn apply_mask(buf: &mut [u8], mask: [u8; 4]) {
-    apply_mask_fast32(buf, mask)
-}
-
-/// A safe unoptimized mask application.
-#[inline]
-fn apply_mask_fallback(buf: &mut [u8], mask: [u8; 4]) {
-    for (i, byte) in buf.iter_mut().enumerate() {
-        *byte ^= mask[i & 3];
-    }
-}
-
-/// Faster version of `apply_mask()` which operates on 4-byte blocks.
-#[inline]
-pub fn apply_mask_fast32(buf: &mut [u8], mask: [u8; 4]) {
     let mask_u32 = u32::from_ne_bytes(mask);
+    let (chunks, tail) = buf.as_chunks_mut::<4>();
+    chunks
+        .iter_mut()
+        .for_each(|c| *c = (u32::from_ne_bytes(*c) ^ mask_u32).to_ne_bytes());
+    tail.iter_mut().zip(mask).for_each(|(b, m)| *b ^= m);
+}
 
-    // SAFETY:
-    //
-    // https://github.com/snapview/tungstenite-rs/pull/126
-    let (prefix, words, suffix) = unsafe { buf.align_to_mut::<u32>() };
-    apply_mask_fallback(prefix, mask);
-    let head = prefix.len() & 3;
-    let mask_u32 = if head > 0 {
-        if cfg!(target_endian = "big") {
-            mask_u32.rotate_left(8 * head as u32)
-        } else {
-            mask_u32.rotate_right(8 * head as u32)
-        }
-    } else {
-        mask_u32
-    };
-    for word in words.iter_mut() {
-        *word ^= mask_u32;
-    }
-    apply_mask_fallback(suffix, mask_u32.to_ne_bytes());
+/// Copy `src` into uninitialized `dst` while applying `mask` in a single pass.
+///
+/// # Panics
+/// Panics if `dst.len() != src.len()`.
+#[inline]
+pub(crate) fn copy_masked(dst: &mut [MaybeUninit<u8>], src: &[u8], mask: [u8; 4]) {
+    assert_eq!(dst.len(), src.len());
+
+    let mask_u32 = u32::from_ne_bytes(mask);
+    let (src_chunks, src_tail) = src.as_chunks::<4>();
+    let (dst_chunks, dst_tail) = dst.as_chunks_mut::<4>();
+    dst_chunks.iter_mut().zip(src_chunks).for_each(|(d, s)| {
+        d.write_copy_of_slice(&(u32::from_ne_bytes(*s) ^ mask_u32).to_ne_bytes());
+    });
+    dst_tail.iter_mut().zip(src_tail).zip(mask).for_each(|((d, &s), m)| {
+        d.write(s ^ m);
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn apply_mask_fallback(buf: &mut [u8], mask: [u8; 4]) {
+        for (i, byte) in buf.iter_mut().enumerate() {
+            *byte ^= mask[i & 3];
+        }
+    }
+
+    fn test_pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| ((i * 37 + 13) & 0xff) as u8).collect()
+    }
 
     #[test]
     fn test_apply_mask() {
@@ -53,18 +55,51 @@ mod tests {
 
         for data_len in 0..=unmasked.len() {
             let unmasked = &unmasked[0..data_len];
-            // Check masking with different alignment.
             for off in 0..=3 {
                 if unmasked.len() < off {
                     continue;
                 }
+                let mut expected = unmasked.to_vec();
+                apply_mask_fallback(&mut expected[off..], mask);
+
                 let mut masked = unmasked.to_vec();
-                apply_mask_fallback(&mut masked[off..], mask);
+                apply_mask(&mut masked[off..], mask);
+                assert_eq!(masked, expected);
+            }
+        }
+    }
 
-                let mut masked_fast = unmasked.to_vec();
-                apply_mask_fast32(&mut masked_fast[off..], mask);
+    #[test]
+    fn exhaustive_apply_mask_and_copy_masked_lengths_and_offsets() {
+        let mask = [0x6d, 0xb6, 0xb2, 0x80];
+        let src_backing = test_pattern(63 + 257);
 
-                assert_eq!(masked, masked_fast);
+        for len in 0..=257 {
+            for src_off in 0..=63 {
+                let src = &src_backing[src_off..src_off + len];
+
+                let mut expected = src.to_vec();
+                apply_mask_fallback(&mut expected, mask);
+
+                let mut in_place_backing = src_backing[..src_off + len].to_vec();
+                apply_mask(&mut in_place_backing[src_off..], mask);
+                assert_eq!(
+                    &in_place_backing[src_off..],
+                    expected.as_slice(),
+                    "apply_mask len={len} off={src_off}"
+                );
+
+                let dst_off = (src_off * 7 + len) & 63;
+                let mut dst_backing = vec![MaybeUninit::new(0xAAu8); dst_off + len];
+                copy_masked(&mut dst_backing[dst_off..dst_off + len], src, mask);
+                let actual: Vec<u8> = dst_backing[dst_off..dst_off + len]
+                    .iter()
+                    .map(|b| unsafe { b.assume_init() })
+                    .collect();
+                assert_eq!(
+                    actual, expected,
+                    "copy_masked len={len} src_off={src_off} dst_off={dst_off}"
+                );
             }
         }
     }

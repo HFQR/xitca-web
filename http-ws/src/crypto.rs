@@ -2,9 +2,9 @@
 //!
 //! the handshake needs exactly one hash (`sha1(key ++ GUID)`), two fixed size base64
 //! encodings and a few random bytes per frame. depending on the `sha1`, `base64` and
-//! `rand` crates for this pulls the whole RustCrypto `digest` stack plus a userspace
-//! CSPRNG into the tree, so they are implemented here instead. only `getrandom` is kept
-//! as it is the portable interface to the operating system entropy source.
+//! `rand` crates for this pulls the whole RustCrypto `digest` and `rand` dependency trees
+//! into the workspace, so minimal implementations live here instead. only `getrandom` is
+//! kept as it is the portable interface to the operating system entropy source.
 
 /// SHA-1 as specified by [RFC 3174].
 ///
@@ -159,48 +159,147 @@ pub(crate) fn base64<const IN: usize, const OUT: usize>(input: &[u8; IN]) -> [u8
     out
 }
 
-/// size of the thread local entropy pool. kept small so few unused random bytes are
-/// resident at any time.
-const POOL: usize = 256;
+const CHACHA_CONSTANTS: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
 
-/// buffered operating system entropy and the offset of the first unused byte.
-struct Pool {
-    buf: [u8; POOL],
+const CHACHA_ROUNDS: [[usize; 4]; 8] = [
+    // column rounds
+    [0, 4, 8, 12],
+    [1, 5, 9, 13],
+    [2, 6, 10, 14],
+    [3, 7, 11, 15],
+    // diagonal rounds
+    [0, 5, 10, 15],
+    [1, 6, 11, 12],
+    [2, 7, 8, 13],
+    [3, 4, 9, 14],
+];
+
+/// ChaCha quarter round on 4 state words.
+#[inline(always)]
+fn quarter_round(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    state[a] = state[a].wrapping_add(state[b]);
+    state[d] = (state[d] ^ state[a]).rotate_left(16);
+
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] = (state[b] ^ state[c]).rotate_left(12);
+
+    state[a] = state[a].wrapping_add(state[b]);
+    state[d] = (state[d] ^ state[a]).rotate_left(8);
+
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] = (state[b] ^ state[c]).rotate_left(7);
+}
+
+/// ChaCha core block function using the RFC 8439 state matrix layout.
+#[inline]
+fn chacha_block<const DOUBLE_ROUNDS: usize>(state: [u32; 16]) -> [u8; 64] {
+    let mut x = state;
+    for _ in 0..DOUBLE_ROUNDS {
+        for [a, b, c, d] in CHACHA_ROUNDS {
+            quarter_round(&mut x, a, b, c, d);
+        }
+    }
+
+    let mut out = [0u8; 64];
+    out.as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(x)
+        .zip(state)
+        .for_each(|((chunk, word), init)| *chunk = word.wrapping_add(init).to_le_bytes());
+    out
+}
+
+/// Thread-local ChaCha12 CSPRNG seeded once from the operating system entropy source.
+///
+/// `state` holds the RFC 8439 matrix: constants (`0..4`), 256-bit key (`4..12`),
+/// 32-bit block counter (`12`), and 96-bit nonce (`13..16`). `state[0] == 0` marks
+/// an unseeded instance.
+struct ChaChaRng {
+    state: [u32; 16],
+    buf: [u8; 64],
     pos: usize,
 }
 
+impl ChaChaRng {
+    const fn new() -> Self {
+        Self {
+            state: [0; 16],
+            buf: [0; 64],
+            pos: 64,
+        }
+    }
+
+    #[cold]
+    fn reseed(&mut self) {
+        let mut seed = [0u8; 44];
+        getrandom::fill(&mut seed).expect("operating system entropy source is unavailable");
+        let mut words = seed.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c));
+
+        self.state[..4].copy_from_slice(&CHACHA_CONSTANTS);
+        self.state[4..12]
+            .iter_mut()
+            .zip(words.by_ref())
+            .for_each(|(dst, src)| *dst = src);
+        self.state[12] = 0;
+        self.state[13..16]
+            .iter_mut()
+            .zip(words)
+            .for_each(|(dst, src)| *dst = src);
+        seed.fill(0);
+        self.pos = 64;
+    }
+
+    #[inline(never)]
+    fn refill(&mut self) {
+        if self.state[0] == 0 || self.state[12] == u32::MAX {
+            self.reseed();
+        }
+        self.buf = chacha_block::<6>(self.state);
+        self.state[12] += 1;
+        self.pos = 0;
+    }
+
+    fn draw<const N: usize>(&mut self) -> [u8; N] {
+        const {
+            assert!(N <= 64, "requested more random bytes than a single ChaCha block holds");
+        }
+
+        if self.pos + N > 64 {
+            self.refill();
+        }
+
+        let taken = &mut self.buf[self.pos..self.pos + N];
+        let mut out = [0; N];
+        out.copy_from_slice(taken);
+        taken.fill(0);
+        self.pos += N;
+        out
+    }
+}
+
 std::thread_local! {
-    /// starts fully consumed so the first draw refills from the OS.
-    static POOLED: core::cell::RefCell<Pool> = const {
-        core::cell::RefCell::new(Pool { buf: [0; POOL], pos: POOL })
+    /// starts unseeded so the first draw seeds from the OS once and refills in userspace.
+    static RNG: core::cell::RefCell<ChaChaRng> = const {
+        core::cell::RefCell::new(ChaChaRng::new())
     };
 }
 
-/// `N` random bytes from the operating system CSPRNG.
+/// `N` random bytes directly from the operating system CSPRNG.
 ///
-/// RFC6455 requires the per frame masking key to be unpredictable, so a weaker userspace
-/// generator is not an option. the key is only 4 bytes though, so bytes are drawn from the
-/// OS in `POOL` sized batches to keep a syscall off the per frame path. the bytes handed
-/// out are OS CSPRNG output either way, batching only amortizes the call.
+/// Used for one-time handshake keys (`Sec-WebSocket-Key`).
+pub(crate) fn random_os<const N: usize>() -> [u8; N] {
+    let mut out = [0; N];
+    getrandom::fill(&mut out).expect("operating system entropy source is unavailable");
+    out
+}
+
+/// `N` cryptographically unpredictable random bytes from the thread-local ChaCha12 CSPRNG.
+///
+/// Seeded once per thread from the OS CSPRNG via `getrandom::fill`, then refilled in
+/// userspace (64 bytes per ChaCha12 block, zero syscalls on the per-frame masking hot path).
 pub(crate) fn random<const N: usize>() -> [u8; N] {
-    const {
-        assert!(N <= POOL, "requested more random bytes than the pool holds");
-    }
-
-    POOLED.with_borrow_mut(|pool| {
-        if pool.pos + N > POOL {
-            getrandom::fill(&mut pool.buf).expect("operating system entropy source is unavailable");
-            pool.pos = 0;
-        }
-
-        let taken = &mut pool.buf[pool.pos..pool.pos + N];
-        let mut out = [0; N];
-        out.copy_from_slice(taken);
-        // consumed bytes go on the wire, but clear them so they do not linger in the pool.
-        taken.fill(0);
-        pool.pos += N;
-        out
-    })
+    RNG.with_borrow_mut(|rng| rng.draw::<N>())
 }
 
 #[cfg(test)]
@@ -301,19 +400,89 @@ mod test {
         assert!(encoded.iter().all(|b| B64.contains(b)));
     }
 
+    fn chacha_state(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u32; 16] {
+        let mut state = [0u32; 16];
+        state[..4].copy_from_slice(&CHACHA_CONSTANTS);
+        state[4..12]
+            .iter_mut()
+            .zip(key.as_chunks::<4>().0)
+            .for_each(|(w, c)| *w = u32::from_le_bytes(*c));
+        state[12] = counter;
+        state[13..16]
+            .iter_mut()
+            .zip(nonce.as_chunks::<4>().0)
+            .for_each(|(w, c)| *w = u32::from_le_bytes(*c));
+        state
+    }
+
+    #[test]
+    fn chacha12_tc1_vector() {
+        // draft-strombergson-chacha-test-vectors TC1: 256-bit all-zero key, counter=0, all-zero nonce, 12 rounds.
+        let out = chacha_block::<6>(chacha_state(&[0; 32], 0, &[0; 12]));
+        assert_eq!(
+            hex(&out),
+            concat!(
+                "9bf49a6a0755f953811fce125f2683d5",
+                "0429c3bb49e074147e0089a52eae155f",
+                "0564f879d27ae3c02ce82834acfa8c79",
+                "3a629f2ca0de6919610be82f411326be",
+            )
+        );
+    }
+
+    #[test]
+    fn chacha20_rfc8439_section_2_3_2_vector() {
+        // RFC 8439 Section 2.3.2 block test vector exercises all key, counter, and nonce positions.
+        let key: [u8; 32] = core::array::from_fn(|i| i as u8);
+        let nonce = [0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0x00];
+
+        let out = chacha_block::<10>(chacha_state(&key, 1, &nonce));
+        assert_eq!(
+            hex(&out),
+            concat!(
+                "10f1e7e4d13b5915500fdd1fa32071c4",
+                "c7d1f4c733c068030422aa9ac3d46c4e",
+                "d2826446079faa0914c2d705d98b02a2",
+                "b5129cd1de164eb9cbd083e8a2503c4e",
+            )
+        );
+    }
+
+    #[test]
+    fn chacha_rng_reseeds_on_counter_limit() {
+        let mut rng = ChaChaRng::new();
+        let _ = rng.draw::<4>();
+        assert_eq!(&rng.state[..4], &CHACHA_CONSTANTS);
+        assert_eq!(rng.state[12], 1);
+
+        let old_state = rng.state;
+        rng.state[12] = u32::MAX;
+        rng.pos = 64;
+
+        let _ = rng.draw::<4>();
+        assert_eq!(rng.state[12], 1);
+        assert!(rng.state[4..12] != old_state[4..12] || rng.state[13..16] != old_state[13..16]);
+    }
+
     #[test]
     fn random_is_not_constant() {
-        // draws far more than POOL bytes to cover the refill path.
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..500 {
+        // 10,000 draws of 4-byte masking keys (625 ChaCha12 block refills).
+        let mut seen = std::collections::HashSet::with_capacity(10_000);
+        for _ in 0..10_000 {
             seen.insert(random::<4>());
         }
-        assert!(seen.len() > 400, "masking keys repeat far too often: {}", seen.len());
+        assert!(seen.len() >= 9_990, "masking keys repeat far too often: {}", seen.len());
 
         let mut seen = std::collections::HashSet::new();
         for _ in 0..100 {
             seen.insert(random::<16>());
         }
         assert_eq!(seen.len(), 100);
+
+        let mut seen_os = std::collections::HashSet::new();
+        for _ in 0..100 {
+            seen_os.insert(random_os::<16>());
+        }
+        assert_eq!(seen_os.len(), 100);
     }
 }

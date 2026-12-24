@@ -6,7 +6,7 @@ use tracing::debug;
 use super::{
     crypto::random,
     error::ProtocolError,
-    mask::apply_mask,
+    mask::{apply_mask, copy_masked},
     proto::{CloseCode, CloseReason, OpCode},
 };
 
@@ -28,6 +28,11 @@ impl Parser {
         let first = src[0];
         let second = src[1];
         let finished = first & 0x80 != 0;
+
+        // RSV1, RSV2, RSV3 must be 0 when no extension is negotiated (RFC 6455 section 5.2).
+        if first & 0x70 != 0 {
+            return Err(ProtocolError::BadOpCode);
+        }
 
         // check masking
         let masked = second & 0x80 != 0;
@@ -144,32 +149,58 @@ impl Parser {
         })
     }
 
+    /// Encode a WebSocket frame header into `dst`, returning the number of bytes written (2..=14).
+    #[inline]
+    pub fn encode_header(
+        opcode: OpCode,
+        fin: bool,
+        payload_len: usize,
+        mask: Option<[u8; 4]>,
+        dst: &mut [u8; 14],
+    ) -> usize {
+        let one = if fin { 0x80 | u8::from(opcode) } else { u8::from(opcode) };
+        let mask_bit = if mask.is_some() { 0x80 } else { 0 };
+
+        dst[0] = one;
+        let mut idx = if payload_len < 126 {
+            dst[1] = mask_bit | payload_len as u8;
+            2
+        } else if payload_len <= 65_535 {
+            dst[1] = mask_bit | 126;
+            dst[2..4].copy_from_slice(&(payload_len as u16).to_be_bytes());
+            4
+        } else {
+            dst[1] = mask_bit | 127;
+            dst[2..10].copy_from_slice(&(payload_len as u64).to_be_bytes());
+            10
+        };
+
+        if let Some(mask) = mask {
+            dst[idx..idx + 4].copy_from_slice(&mask);
+            idx += 4;
+        }
+
+        idx
+    }
+
     /// Generate binary representation
     pub fn write_message<B: AsRef<[u8]>>(dst: &mut BytesMut, pl: B, op: OpCode, fin: bool, mask: bool) {
         let payload = pl.as_ref();
-        let one = if fin { 0x80 | u8::from(op) } else { u8::from(op) };
         let len = payload.len();
-        let (two, len_maybe_mask) = if mask { (0x80, len + 4) } else { (0, len) };
+        let mask_key = mask.then(random::<4>);
 
-        if len < 126 {
-            dst.reserve(len_maybe_mask + 2);
-            dst.put_slice(&[one, two | len as u8]);
-        } else if len <= 65_535 {
-            dst.reserve(len_maybe_mask + 4);
-            dst.put_slice(&[one, two | 126]);
-            dst.put_u16(len as u16);
-        } else {
-            dst.reserve(len_maybe_mask + 10);
-            dst.put_slice(&[one, two | 127]);
-            dst.put_u64(len as u64);
-        };
+        let mut hdr = [0u8; 14];
+        let hdr_len = Self::encode_header(op, fin, len, mask_key, &mut hdr);
 
-        if mask {
-            let mask = random::<4>();
-            dst.put_slice(&mask);
-            dst.put_slice(payload);
-            let pos = dst.len() - len;
-            apply_mask(&mut dst[pos..], mask);
+        dst.reserve(hdr_len + len);
+        dst.put_slice(&hdr[..hdr_len]);
+
+        if let Some(mask_key) = mask_key {
+            copy_masked(&mut dst.spare_capacity_mut()[..len], payload, mask_key);
+            // SAFETY: `dst.reserve(hdr_len + len)` ensured at least `len` bytes of spare
+            // capacity remain after writing `hdr_len` bytes, and `copy_masked` initialized
+            // every byte in `..len`.
+            unsafe { dst.advance_mut(len) };
         } else {
             dst.put_slice(payload);
         }
@@ -348,5 +379,57 @@ mod tests {
         let mut buf = BytesMut::new();
         Parser::write_close(&mut buf, None, false);
         assert_eq!(&buf[..], &vec![0x88, 0x00][..]);
+    }
+
+    #[test]
+    fn test_reject_non_zero_rsv_bits() {
+        for rsv in [0x40u8, 0x20, 0x10, 0x60, 0x50, 0x30, 0x70] {
+            let mut buf = BytesMut::from(&[0x80 | rsv | 0x01, 0x00][..]);
+            let err = Parser::parse(&mut buf, false, 1024).unwrap_err();
+            assert!(
+                matches!(err, ProtocolError::BadOpCode),
+                "expected BadOpCode for rsv={rsv:#x}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_encode_header_variants() {
+        let mut hdr = [0u8; 14];
+
+        let n = Parser::encode_header(OpCode::Text, true, 5, None, &mut hdr);
+        assert_eq!(n, 2);
+        assert_eq!(&hdr[..n], &[0x81, 5]);
+
+        let mask = [1, 2, 3, 4];
+        let n = Parser::encode_header(OpCode::Binary, false, 125, Some(mask), &mut hdr);
+        assert_eq!(n, 6);
+        assert_eq!(&hdr[..n], &[0x02, 0x80 | 125, 1, 2, 3, 4]);
+
+        let n = Parser::encode_header(OpCode::Binary, true, 126, None, &mut hdr);
+        assert_eq!(n, 4);
+        assert_eq!(&hdr[..n], &[0x82, 126, 0, 126]);
+
+        let n = Parser::encode_header(OpCode::Text, true, 65_535, Some(mask), &mut hdr);
+        assert_eq!(n, 8);
+        assert_eq!(&hdr[..n], &[0x81, 0x80 | 126, 0xff, 0xff, 1, 2, 3, 4]);
+
+        let n = Parser::encode_header(OpCode::Binary, true, 65_536, Some(mask), &mut hdr);
+        assert_eq!(n, 14);
+        assert_eq!(&hdr[..n], &[0x82, 0x80 | 127, 0, 0, 0, 0, 0, 1, 0, 0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn test_write_message_masked_roundtrip() {
+        for len in [0usize, 1, 3, 4, 15, 16, 31, 32, 63, 64, 125, 126, 257, 4096, 65_536] {
+            let payload: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
+            let mut buf = BytesMut::new();
+            Parser::write_message(&mut buf, &payload, OpCode::Binary, true, true);
+            let frame = extract(Parser::parse(&mut buf, true, 128 * 1024));
+            assert!(frame.finished);
+            assert_eq!(frame.opcode, OpCode::Binary);
+            assert_eq!(frame.payload.as_ref(), payload.as_slice());
+            assert!(buf.is_empty());
+        }
     }
 }

@@ -183,7 +183,7 @@ impl ResponseSender {
     #[inline]
     pub async fn text(&self, txt: impl Into<Bytes>) -> Result<(), ProtocolError> {
         let bytes = txt.into();
-        core::str::from_utf8(&bytes).map_err(|_| ProtocolError::BadOpCode)?;
+        super::codec::validate_utf8(&bytes)?;
         self.send(Message::Text(bytes)).await
     }
 

@@ -113,8 +113,8 @@ pub fn client_request_extend<B>(req: &mut Request<B>) {
             req.headers_mut().insert(UPGRADE, WEBSOCKET);
             req.headers_mut().insert(CONNECTION, UPGRADE_VALUE);
 
-            // generate 24 bytes base64 encoded random key.
-            let output = crypto::base64::<16, 24>(&crypto::random());
+            // generate 24 bytes base64 encoded random key directly from the OS CSPRNG.
+            let output = crypto::base64::<16, 24>(&crypto::random_os());
 
             req.headers_mut()
                 .insert(SEC_WEBSOCKET_KEY, HeaderValue::from_bytes(&output).unwrap());
@@ -180,6 +180,34 @@ pub fn handshake_h2(method: &Method, headers: &HeaderMap) -> Result<Builder, Han
     Ok(Response::builder().status(StatusCode::OK))
 }
 
+/// Verify HTTP/1.1 WebSocket client handshake response headers against the original client
+/// `Sec-WebSocket-Key`.
+///
+/// Checks that:
+/// - `Upgrade` header contains `"websocket"` (ASCII case-insensitive),
+/// - `Connection` header contains `"upgrade"` (ASCII case-insensitive),
+/// - `Sec-WebSocket-Accept` header matches [`hash_key(key)`].
+pub fn verify_client_handshake(key: &[u8], headers: &HeaderMap) -> Result<(), HandshakeError> {
+    if !has_header_substring_ignore_case(headers, UPGRADE, b"websocket") {
+        return Err(HandshakeError::NoWebsocketUpgrade);
+    }
+
+    if !has_header_substring_ignore_case(headers, CONNECTION, b"upgrade") {
+        return Err(HandshakeError::NoConnectionUpgrade);
+    }
+
+    let accept = headers
+        .get(SEC_WEBSOCKET_ACCEPT)
+        .ok_or(HandshakeError::BadWebsocketKey)?;
+    let expected = hash_key(key);
+
+    if accept.as_bytes() != expected.as_slice() {
+        return Err(HandshakeError::BadWebsocketKey);
+    }
+
+    Ok(())
+}
+
 /// Verify WebSocket handshake request and return `SEC_WEBSOCKET_KEY` header value as `&[u8]`
 fn verify_handshake<'a>(method: &'a Method, headers: &'a HeaderMap) -> Result<&'a [u8], HandshakeError> {
     // Check for method
@@ -188,24 +216,12 @@ fn verify_handshake<'a>(method: &'a Method, headers: &'a HeaderMap) -> Result<&'
     }
 
     // Check for "Upgrade" header
-    let has_upgrade_hd = headers
-        .get(UPGRADE)
-        .and_then(|hdr| hdr.to_str().ok())
-        .filter(|s| s.to_ascii_lowercase().contains("websocket"))
-        .is_some();
-
-    if !has_upgrade_hd {
+    if !has_header_substring_ignore_case(headers, UPGRADE, b"websocket") {
         return Err(HandshakeError::NoWebsocketUpgrade);
     }
 
     // Check for "Connection" header
-    let has_connection_hd = headers
-        .get(CONNECTION)
-        .and_then(|hdr| hdr.to_str().ok())
-        .filter(|s| s.to_ascii_lowercase().contains("upgrade"))
-        .is_some();
-
-    if !has_connection_hd {
+    if !has_header_substring_ignore_case(headers, CONNECTION, b"upgrade") {
         return Err(HandshakeError::NoConnectionUpgrade);
     }
 
@@ -215,6 +231,23 @@ fn verify_handshake<'a>(method: &'a Method, headers: &'a HeaderMap) -> Result<&'
     let value = headers.get(SEC_WEBSOCKET_KEY).ok_or(HandshakeError::BadWebsocketKey)?;
 
     Ok(value.as_bytes())
+}
+
+fn has_header_substring_ignore_case(headers: &HeaderMap, name: http::header::HeaderName, needle: &[u8]) -> bool {
+    headers.get_all(name).iter().any(|hdr| {
+        hdr.to_str()
+            .ok()
+            .is_some_and(|s| contains_ascii_ignore_case(s.as_bytes(), needle))
+    })
+}
+
+fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 /// Create WebSocket handshake response.
@@ -421,5 +454,65 @@ mod tests {
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         let res = Builder::from(HandshakeError::BadWebsocketKey).body(()).unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn test_verify_client_handshake() {
+        let req = client_request_from_uri(Uri::from_static("ws://example.com/ws"), Version::HTTP_11);
+        let key = req.headers().get(SEC_WEBSOCKET_KEY).unwrap().as_bytes().to_vec();
+        assert_eq!(key.len(), 24);
+
+        let res = handshake(req.method(), req.headers()).unwrap().body(()).unwrap();
+        assert_eq!(res.status(), StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(verify_client_handshake(&key, res.headers()), Ok(()));
+
+        // Case-insensitive headers and multi-token Connection header.
+        let mut headers = HeaderMap::new();
+        headers.insert(UPGRADE, HeaderValue::from_static("WebSocket"));
+        headers.insert(CONNECTION, HeaderValue::from_static("keep-alive, Upgrade"));
+        headers.insert(SEC_WEBSOCKET_ACCEPT, HeaderValue::from_bytes(&hash_key(&key)).unwrap());
+        assert_eq!(verify_client_handshake(&key, &headers), Ok(()));
+
+        // Missing or wrong Upgrade header.
+        let mut bad_upgrade = headers.clone();
+        bad_upgrade.insert(UPGRADE, HeaderValue::from_static("h2c"));
+        assert_eq!(
+            verify_client_handshake(&key, &bad_upgrade),
+            Err(HandshakeError::NoWebsocketUpgrade)
+        );
+        bad_upgrade.remove(UPGRADE);
+        assert_eq!(
+            verify_client_handshake(&key, &bad_upgrade),
+            Err(HandshakeError::NoWebsocketUpgrade)
+        );
+
+        // Missing or wrong Connection header.
+        let mut bad_conn = headers.clone();
+        bad_conn.insert(CONNECTION, HeaderValue::from_static("keep-alive"));
+        assert_eq!(
+            verify_client_handshake(&key, &bad_conn),
+            Err(HandshakeError::NoConnectionUpgrade)
+        );
+        bad_conn.remove(CONNECTION);
+        assert_eq!(
+            verify_client_handshake(&key, &bad_conn),
+            Err(HandshakeError::NoConnectionUpgrade)
+        );
+
+        // Missing or mismatched Sec-WebSocket-Accept header.
+        let mut bad_accept = headers.clone();
+        bad_accept.insert(
+            SEC_WEBSOCKET_ACCEPT,
+            HeaderValue::from_bytes(&hash_key(b"different-key-0000000000")).unwrap(),
+        );
+        assert_eq!(
+            verify_client_handshake(&key, &bad_accept),
+            Err(HandshakeError::BadWebsocketKey)
+        );
+        bad_accept.remove(SEC_WEBSOCKET_ACCEPT);
+        assert_eq!(
+            verify_client_handshake(&key, &bad_accept),
+            Err(HandshakeError::BadWebsocketKey)
+        );
     }
 }
