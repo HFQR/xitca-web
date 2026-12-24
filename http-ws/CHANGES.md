@@ -1,3 +1,17 @@
+# 0.4.2
+## Add
+- add `verify_client_handshake` for validating HTTP/1.1 client handshake response headers.
+- add `Codec::encode_slice` for encoding frames directly from borrowed `&[u8]`.
+- add `Codec::encode_header` for encoding frame headers into a `[u8; 14]` buffer.
+- add `Codec::{set_validate_utf8, validate_utf8}` methods for opt-in UTF-8 validation of decoded unfragmented `OpCode::Text` frames (disabled by default for `0.4.x` compatibility).
+
+## Fix
+- fix `Codec::decode` yielding `Item::Continue` instead of `Item::Last` on finalized (`FIN=1`) continuation frames.
+- reject fragmented `Ping` and `Pong` control frames.
+- reject interleaved unfragmented `Text` and `Binary` frames during an active continuation.
+- reject frames with non-zero `RSV1`/`RSV2`/`RSV3` bits.
+- enforce RFC 6455 control frame rules and continuation state.
+
 # 0.4.1
 ## Change
 - update MSRV to 1.98
