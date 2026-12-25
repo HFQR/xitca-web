@@ -193,12 +193,21 @@ pub enum ParseError {
     Json(serde_json::Error),
     #[cfg(feature = "websocket")]
     WebSocket(http_ws::ProtocolError),
+    #[cfg(feature = "websocket")]
+    WebSocketHandshake(http_ws::HandshakeError),
 }
 
 #[cfg(feature = "websocket")]
 impl From<http_ws::ProtocolError> for Error {
     fn from(e: http_ws::ProtocolError) -> Self {
         Self::Parse(ParseError::WebSocket(e))
+    }
+}
+
+#[cfg(feature = "websocket")]
+impl From<http_ws::HandshakeError> for Error {
+    fn from(e: http_ws::HandshakeError) -> Self {
+        Self::Parse(ParseError::WebSocketHandshake(e))
     }
 }
 

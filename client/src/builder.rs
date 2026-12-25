@@ -15,7 +15,7 @@ use crate::{
     timeout::TimeoutConfig,
     tls::{
         TlsStream,
-        connector::{self, Connector},
+        connector::{self, Connector, TlsConnect},
     },
 };
 
@@ -198,6 +198,10 @@ impl ClientBuilder {
     ///     fn is_marked_destroy(&self) -> bool {
     ///         true
     ///     }
+    ///
+    ///     fn take(self: Box<Self>) -> ConnectionExclusive {
+    ///         self.conn
+    ///     }
     /// }
     ///
     /// impl<'a, 'c> Service<PoolRequest<'a, 'c>> for MyPool {
@@ -304,24 +308,25 @@ impl ClientBuilder {
     ///
     /// # Examples
     /// ```rust
-    /// use xitca_client::{error::Error, http::Version, ClientBuilder, TlsStream, Service};
+    /// use xitca_client::{error::Error, http::Version, ClientBuilder, Service, TlsConnect, TlsStream};
     ///
     /// // custom connector type
     /// struct MyConnector;
     ///
     /// // impl trait for connector.
-    /// impl<'n> Service<(&'n str, TlsStream)> for MyConnector {
+    /// impl<'n> Service<TlsConnect<'n>> for MyConnector {
     ///     // expected output types.
     ///     type Response = (TlsStream, Version);
     ///     // potential error type.
     ///     type Error = Error;
     ///
-    ///     // name is string representation of server name.
-    ///     // box io is type erased generic io type. it can be TcpStream, UnixStream, etc.
-    ///     async fn call(&self, (name, io): (&'n str, TlsStream)) -> Result<Self::Response, Self::Error> {
+    ///     // req.hostname is string representation of server name.
+    ///     // req.version is the expected http version (e.g. HTTP_11 for client.ws).
+    ///     // req.io is type erased generic io type. it can be TcpStream, UnixStream, etc.
+    ///     async fn call(&self, req: TlsConnect<'n>) -> Result<Self::Response, Self::Error> {
     ///         // tls handshake logic
     ///         // after tls connected must return another type erase io type and according http version of this connection.
-    ///         Ok((io, Version::HTTP_11))
+    ///         Ok((req.io, Version::HTTP_11))
     ///     }
     /// }
     ///
@@ -332,10 +337,7 @@ impl ClientBuilder {
     /// ```
     pub fn tls_connector<T>(mut self, connector: T) -> Self
     where
-        T: for<'n> Service<(&'n str, TlsStream), Response = (TlsStream, Version), Error = Error>
-            + Send
-            + Sync
-            + 'static,
+        T: for<'n> Service<TlsConnect<'n>, Response = (TlsStream, Version), Error = Error> + Send + Sync + 'static,
     {
         self.connector = Box::new(connector);
         self
