@@ -10,7 +10,7 @@ use futures_sink::Sink;
 
 /// sender part of tunneled connection.
 /// [Sink] trait is used to asynchronously send message.
-pub struct TunnelSink<'a, I>(&'a Tunnel<I>);
+pub struct TunnelSink<'a, I>(pub(crate) &'a Tunnel<I>);
 
 impl<M, I> Sink<M> for TunnelSink<'_, I>
 where

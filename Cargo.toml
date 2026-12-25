@@ -141,7 +141,7 @@ http-file = { version = "0.3.0", default-features = false }
 http-grpc-rs = "0.1.0"
 http-multipart = "0.1.2"
 http-rate = "0.1.1"
-http-ws = "0.4.1"
+http-ws = "0.4.2"
 tokio-uring-xitca = "0.2.2"
 xitca-client = "0.1"
 xitca-codegen = "0.4.0"

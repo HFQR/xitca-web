@@ -18,7 +18,7 @@ use crate::{
     resolver::ResolverService,
     service::HttpService,
     timeout::{Timeout, TimeoutConfig},
-    tls::connector::Connector,
+    tls::connector::{Connector, TlsConnect},
     uri::Uri,
 };
 
@@ -475,7 +475,11 @@ impl Client {
 
                 let (conn, version) = self
                     .connector
-                    .call((connect.hostname(), conn))
+                    .call(TlsConnect {
+                        hostname: connect.hostname(),
+                        version: expected_version,
+                        io: conn,
+                    })
                     .timeout(timer.as_mut())
                     .await
                     .map_err(|_| TimeoutError::TlsHandshake)??;

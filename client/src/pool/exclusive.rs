@@ -215,6 +215,10 @@ where
     pub(crate) fn is_destroy_on_drop(&self) -> bool {
         self.destroy_on_drop
     }
+
+    pub(crate) fn into_inner(self) -> C {
+        PooledConn::from(self).conn
+    }
 }
 
 impl<K, C> Drop for Conn<K, C>

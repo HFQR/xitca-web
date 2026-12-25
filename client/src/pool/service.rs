@@ -145,6 +145,9 @@ pub trait Leaser<Conn>: Send + Sync + DerefMut<Target = Conn> {
 
     /// returns true when the connection is marked as destroy-on-drop.
     fn is_marked_destroy(&self) -> bool;
+
+    /// consume the lease and return the underlying connection.
+    fn take(self: Box<Self>) -> Conn;
 }
 
 /// run dns resolve + transport connect + tls handshake + (when requested)
@@ -249,7 +252,14 @@ async fn establish(
             }
         }
         ver => {
-            let (conn, _) = client.make_exclusive(connect, &mut timer, ver).await?;
+            let (conn, alpn_version) = client.make_exclusive(connect, &mut timer, ver).await?;
+            if alpn_version >= Version::HTTP_2 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("TLS ALPN negotiated {alpn_version:?} for an HTTP/1.x request"),
+                )
+                .into());
+            }
             Ok(SpawnOutCome::Exclusive { conn, version: ver })
         }
     }
@@ -282,6 +292,10 @@ impl Leaser<ConnectionExclusive> for exclusive::Conn<ConnectionKey, ConnectionEx
     fn is_marked_destroy(&self) -> bool {
         self.is_destroy_on_drop()
     }
+
+    fn take(self: Box<Self>) -> ConnectionExclusive {
+        (*self).into_inner()
+    }
 }
 
 impl Leaser<ConnectionShared> for shared::Conn<ConnectionKey, ConnectionShared> {
@@ -291,6 +305,10 @@ impl Leaser<ConnectionShared> for shared::Conn<ConnectionKey, ConnectionShared> 
 
     fn is_marked_destroy(&self) -> bool {
         self.is_destroy_on_drop()
+    }
+
+    fn take(self: Box<Self>) -> ConnectionShared {
+        self.conn.clone()
     }
 }
 

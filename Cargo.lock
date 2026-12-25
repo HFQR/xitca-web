@@ -3240,6 +3240,7 @@ dependencies = [
 name = "xitca-client"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "futures",
  "futures-core",
  "futures-sink",

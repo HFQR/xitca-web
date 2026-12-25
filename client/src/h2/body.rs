@@ -33,10 +33,8 @@ enum Recv {
 /// Though the naming is ResponseBody. It's actually a bi-directional
 /// streaming type that able to add additional stream message to server.
 pub struct ResponseBody {
-    recv: Recv,
-    // TODO: use new type and import from xitca_http?
-    pub(crate) tx: Tx,
-    want_poll_cap: bool,
+    pub(crate) recv: RecvHalf,
+    pub(crate) send: SendHalf,
 }
 
 impl ResponseBody {
@@ -48,21 +46,18 @@ impl ResponseBody {
     /// not, which is what makes a client-speaks-first stream possible.
     pub(super) fn new(tx: Tx, fut: ResponseFuture) -> Self {
         Self {
-            tx,
-            recv: Recv::Pending(fut),
-            want_poll_cap: false,
+            recv: RecvHalf(Recv::Pending(fut)),
+            send: SendHalf {
+                tx,
+                want_poll_cap: false,
+            },
         }
     }
 
     /// Resolve the response head if it has not arrived yet, keeping it for
     /// [`ResponseBody::take_head`]. A no-op for a body constructed with one.
     pub(crate) fn poll_head(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), BodyError>> {
-        if let Recv::Pending(ref mut fut) = self.recv {
-            let res = ready!(Pin::new(fut).poll(cx))?;
-            let (head, rx) = res.into_parts();
-            self.recv = Recv::Ready { rx, head: Some(head) };
-        }
-        Poll::Ready(Ok(()))
+        self.recv.poll_head(cx)
     }
 
     /// Take the head resolved by [`ResponseBody::poll_head`]. `None` when it
@@ -70,12 +65,34 @@ impl ResponseBody {
     ///
     /// Taken once, by whoever awaited it.
     pub(crate) fn take_head(&mut self) -> Option<Parts> {
-        match self.recv {
-            Recv::Pending(_) => None,
-            Recv::Ready { ref mut head, .. } => head.take(),
-        }
+        self.recv.take_head()
     }
 
+    pub(crate) fn poll_send_buf(
+        &mut self,
+        bytes: &mut BytesMut,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), crate::h2::Error>> {
+        self.send.poll_send_buf(bytes, cx)
+    }
+
+    pub(crate) fn send_data(&mut self, bytes: Bytes, eof: bool) -> Result<(), crate::h2::Error> {
+        self.send.send_data(bytes, eof)
+    }
+
+    #[cfg(feature = "websocket")]
+    pub(crate) fn into_split(self) -> (SendHalf, RecvHalf) {
+        (self.send, self.recv)
+    }
+}
+
+pub(crate) struct SendHalf {
+    // TODO: use new type and import from xitca_http?
+    pub(crate) tx: Tx,
+    want_poll_cap: bool,
+}
+
+impl SendHalf {
     pub(crate) fn poll_send_buf(
         &mut self,
         bytes: &mut BytesMut,
@@ -105,45 +122,58 @@ impl ResponseBody {
     }
 }
 
+pub(crate) struct RecvHalf(Recv);
+
+impl RecvHalf {
+    pub(crate) fn poll_head(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), BodyError>> {
+        if let Recv::Pending(ref mut fut) = self.0 {
+            let res = ready!(Pin::new(fut).poll(cx))?;
+            let (head, rx) = res.into_parts();
+            self.0 = Recv::Ready { rx, head: Some(head) };
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    pub(crate) fn take_head(&mut self) -> Option<Parts> {
+        match self.0 {
+            Recv::Pending(_) => None,
+            Recv::Ready { ref mut head, .. } => head.take(),
+        }
+    }
+
+    pub(crate) fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, BodyError>>> {
+        ready!(self.poll_head(cx))?;
+        let Recv::Ready { ref mut rx, .. } = self.0 else {
+            unreachable!("poll_head leaves the receiving half ready or errors")
+        };
+        let Some(data) = ready!(rx.poll_data(cx)).transpose()? else {
+            return Poll::Ready(None);
+        };
+        // TODO: less aggressive window update
+        rx.flow_control().release_capacity(data.len())?;
+        Poll::Ready(Some(Ok(data)))
+    }
+}
+
 impl Body for ResponseBody {
     type Data = Bytes;
     type Error = BodyError;
 
     fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BodyError>>> {
         let this = self.get_mut();
-
-        // There is nothing to read from until the response head has arrived.
-        if let Err(e) = ready!(this.poll_head(cx)) {
-            return Poll::Ready(Some(Err(e)));
+        if let Some(data) = ready!(this.recv.poll_data(cx)).transpose()? {
+            return Poll::Ready(Some(Ok(Frame::Data(data))));
         }
 
-        let Recv::Ready { ref mut rx, .. } = this.recv else {
+        let Recv::Ready { ref mut rx, .. } = this.recv.0 else {
             unreachable!("poll_head leaves the receiving half ready or errors")
         };
 
-        // Try to read data frames first.
-        match rx.poll_data(cx) {
-            Poll::Ready(Some(Ok(data))) => {
-                // TODO: less aggressive window update
-                rx.flow_control().release_capacity(data.len())?;
-                return Poll::Ready(Some(Ok(Frame::Data(data))));
-            }
-            Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e.into()))),
-            Poll::Ready(None) => {}
-            Poll::Pending => return Poll::Pending,
-        }
-
-        // Data stream is exhausted — try to read trailers.
-        match rx.poll_trailers(cx) {
-            Poll::Ready(Ok(Some(trailers))) => Poll::Ready(Some(Ok(Frame::Trailers(trailers)))),
-            Poll::Ready(Ok(None)) => Poll::Ready(None),
-            Poll::Ready(Err(e)) => Poll::Ready(Some(Err(e.into()))),
-            Poll::Pending => Poll::Pending,
-        }
+        Poll::Ready(ready!(rx.poll_trailers(cx))?.map(|trailers| Ok(Frame::Trailers(trailers))))
     }
 
     fn is_end_stream(&self) -> bool {
-        match self.recv {
+        match self.recv.0 {
             // A head that has not arrived cannot be followed by an end of
             // stream that has.
             Recv::Pending(_) => false,

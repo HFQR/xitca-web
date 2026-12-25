@@ -247,6 +247,7 @@ where
     S: AsyncIo,
 {
     loop {
+        crate::h1::body::ensure_read_spare(buf);
         match xitca_unsafe_collection::bytes::read_buf(stream, buf) {
             Ok(n) => {
                 return if n == 0 {

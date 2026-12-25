@@ -271,9 +271,9 @@ impl TunnelIo {
             if self.adaptor.write_cap > 0 {
                 ready |= Ready::WRITABLE;
             } else {
-                body.tx.reserve_capacity(4096);
+                body.send.tx.reserve_capacity(4096);
 
-                if let Poll::Ready(res) = body.tx.poll_capacity(cx) {
+                if let Poll::Ready(res) = body.send.tx.poll_capacity(cx) {
                     ready |= Ready::WRITABLE;
                     match res {
                         Some(Ok(n)) => {
@@ -307,7 +307,8 @@ impl TunnelIo {
     fn poll_shutdown(&mut self, body: &mut crate::h2::body::ResponseBody, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.adaptor.write_cap = 0;
         Poll::Ready(
-            body.tx
+            body.send
+                .tx
                 .send_data(Bytes::new(), true)
                 .map_err(|e| io::Error::new(io::ErrorKind::UnexpectedEof, e)),
         )
@@ -350,7 +351,8 @@ impl TunnelIo {
             return Ok(0);
         }
 
-        body.tx
+        body.send
+            .tx
             .send_data(Bytes::copy_from_slice(&buf[..len]), false)
             .map_err(io::Error::other)?;
         self.adaptor.write_cap -= len;

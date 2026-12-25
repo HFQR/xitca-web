@@ -81,11 +81,17 @@ prost = { workspace = true, default-features = true, optional = true }
 percent-encoding = { workspace = true, optional = true }
 
 # websocket
-http-ws = { workspace = true, features = ["stream"], optional = true }
+http-ws = { workspace = true, optional = true }
 
 # multipart
 http-multipart = { workspace = true, optional = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 futures = { workspace = true, default-features = true }
 tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread"] }
+
+[[bench]]
+name = "ws"
+harness = false
+required-features = ["http1", "websocket"]
