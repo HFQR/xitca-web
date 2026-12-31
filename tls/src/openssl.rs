@@ -19,7 +19,8 @@ use crate::bridge::{self, SyncBridge};
 /// A TLS stream using OpenSSL with completion-based async IO.
 ///
 /// Supports one concurrent read + one concurrent write. Concurrent read + read
-/// or write + write will panic.
+/// or write + write, or using a half whose previous future was dropped before
+/// completion, returns `io::ErrorKind::BrokenPipe`.
 pub struct TlsStream<Io> {
     io: Io,
     tls: RefCell<SslStream<SyncBridge>>,
@@ -112,8 +113,9 @@ where
             match io::Read::read(&mut *tls, buf) {
                 Ok(n) => return Ok(n),
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    // Take read_buf — panics if another read is in progress.
-                    let mut read_buf = tls.get_mut().take_read_buf();
+                    // Take read_buf — returns BrokenPipe if another read is in progress
+                    // or a previous read future was dropped before completion.
+                    let mut read_buf = tls.get_mut().take_read_buf()?;
 
                     // Prepare read_buf for network fill.
                     let len = read_buf.len();
@@ -173,7 +175,7 @@ where
         loop {
             match io::Write::write(&mut *tls, buf) {
                 Ok(n) => {
-                    let buf = tls.get_mut().take_write_buf();
+                    let buf = tls.get_mut().take_write_buf()?;
                     drop(tls);
 
                     let (res, buf) = bridge::drain_write(&self.io, buf).await;
@@ -184,7 +186,7 @@ where
                     return res.map(|_| n);
                 }
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    let buf = tls.get_mut().take_write_buf();
+                    let buf = tls.get_mut().take_write_buf()?;
                     drop(tls);
 
                     let (res, buf) = bridge::drain_write(&self.io, buf).await;

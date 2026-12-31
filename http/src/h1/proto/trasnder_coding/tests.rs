@@ -277,3 +277,22 @@ fn encode_chunked_trailers_empty_after_filter() {
     // all trailers filtered, should still produce valid chunked terminator
     assert_eq!(dst.as_ref(), b"1\r\nx\r\n0\r\n\r\n");
 }
+
+#[test]
+fn is_eof_chunked_and_length() {
+    let mut encoder = TransferCoding::encode_chunked();
+    assert!(!encoder.is_eof());
+
+    let dst = &mut BytesMut::default();
+    encoder.encode(Bytes::from("hi"), dst);
+    assert!(!encoder.is_eof());
+
+    encoder.encode_eof(None, dst);
+    assert!(encoder.is_eof());
+
+    let mut len_encoder = TransferCoding::length(2);
+    assert!(!len_encoder.is_eof());
+    len_encoder.encode(Bytes::from("hi"), dst);
+    len_encoder.encode_eof(None, dst);
+    assert!(len_encoder.is_eof());
+}

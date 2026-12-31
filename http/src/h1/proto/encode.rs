@@ -43,21 +43,23 @@ where
         } = parts;
 
         // decide if content-length or transfer-encoding header would be skipped.
-        let skip_ct_te = match status {
-            StatusCode::SWITCHING_PROTOCOLS => true,
+        let (size, skip_ct_te) = match status {
+            StatusCode::SWITCHING_PROTOCOLS => (SizeHint::None, true),
+            StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED => {
+                self.set_skip_body();
+                (SizeHint::None, status == StatusCode::NO_CONTENT)
+            }
             // Sending content-length or transfer-encoding header on 2xx response
             // to CONNECT is forbidden in RFC 7231.
-            s if self.is_connect_method() && s.is_success() => true,
+            s if self.is_connect_method() && s.is_success() => (SizeHint::None, true),
             s if s.is_informational() => {
                 error!("response with 1xx status code not supported");
                 return Err(ProtoError::Status);
             }
-            _ => false,
+            _ => (body.size_hint(), false),
         };
 
         self.encode_version_status_reason(buf, status);
-
-        let size = body.size_hint();
 
         self.encode_headers(&mut headers, size, buf, skip_ct_te).inspect(|_| {
             // put header map back to cache.
@@ -126,12 +128,12 @@ where
                     }
                     self.try_set_close_from_header(&value)?;
                 }
-                UPGRADE => encoding = TransferCoding::upgrade(),
+                UPGRADE => self.set_encoding(&mut encoding, TransferCoding::upgrade()),
                 DATE => skip_date = true,
                 CONTENT_LENGTH => {
                     debug_assert!(!skip_ct_te, "CONTENT_LENGTH header can not be set");
                     let value = header::parse_content_length(&value)?;
-                    encoding = TransferCoding::length(value);
+                    self.set_encoding(&mut encoding, TransferCoding::length(value));
                     skip_ct_te = true;
                 }
                 TRANSFER_ENCODING => {
@@ -139,7 +141,7 @@ where
                     for val in value.to_str().map_err(|_| ProtoError::HeaderValue)?.split(',') {
                         let val = val.trim();
                         if val.eq_ignore_ascii_case("chunked") {
-                            encoding = TransferCoding::encode_chunked();
+                            self.set_encoding(&mut encoding, TransferCoding::encode_chunked());
                             skip_ct_te = true;
                         }
                     }
@@ -168,7 +170,7 @@ where
 
         // special handling for head method request by removing potential unwanted response body.
         if self.is_head_method() {
-            try_remove_body(buf, skip_ct_te, size, &mut encoding);
+            try_remove_body(buf, skip_ct_te, size);
         // encode transfer-encoding or content-length if header map didn't provide them.
         } else if !skip_ct_te {
             encoding = match size {
@@ -199,6 +201,12 @@ where
 
         Ok(encoding)
     }
+
+    fn set_encoding(&self, target: &mut TransferCoding, val: TransferCoding) {
+        if !(self.is_skip_body() || self.is_head_method()) {
+            *target = val;
+        }
+    }
 }
 
 const CHUNKED_HEADER: &[u8; 28] = b"\r\ntransfer-encoding: chunked";
@@ -206,9 +214,7 @@ const CLOSE_HEADER: &[u8; 19] = b"\r\nconnection: close";
 
 #[cold]
 #[inline(never)]
-fn try_remove_body(buf: &mut BytesMut, skip_ct_te: bool, size: SizeHint, encoding: &mut TransferCoding) {
-    *encoding = TransferCoding::eof();
-
+fn try_remove_body(buf: &mut BytesMut, skip_ct_te: bool, size: SizeHint) {
     match size {
         SizeHint::None => return,
         SizeHint::Unknown if !skip_ct_te => {

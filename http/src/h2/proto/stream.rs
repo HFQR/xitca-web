@@ -194,13 +194,6 @@ impl Stream {
         Poll::Ready(opt)
     }
 
-    pub(super) fn promote_cancel_to_close_recv(&mut self) {
-        if matches!(self.recv_state, State::Cancel) {
-            self.recv_state = State::Close;
-            self.try_revert_cancel_error();
-        }
-    }
-
     pub(super) fn close_send(&mut self) {
         self.send_state = State::Close;
     }
@@ -219,15 +212,10 @@ impl Stream {
 
         self.recv_window += window;
 
-        match self.recv_state {
-            State::Open => {
-                self.recv_state = State::Cancel;
-                self.try_set_pending_error(StreamError::NoError);
-            }
-            _ => {
-                self.recv_state = State::Close;
-            }
+        if self.recv_state.is_open() {
+            self.try_set_pending_error(StreamError::NoError);
         }
+        self.recv_state = State::Close;
 
         window
     }
@@ -237,10 +225,6 @@ impl Stream {
             (State::Close, State::Close) => match self.pending_error.take() {
                 Some(err) if err.transportable() => TryRemove::ResetRemove(err),
                 _ => TryRemove::Remove,
-            },
-            (State::Cancel, State::Close) => match self.pending_error.take() {
-                Some(StreamError::NoError) => TryRemove::ResetKeep(StreamError::NoError),
-                _ => TryRemove::Keep,
             },
             _ => TryRemove::Keep,
         }
@@ -313,28 +297,30 @@ impl Stream {
         }
     }
 
-    fn try_revert_cancel_error(&mut self) {
+    pub(super) fn try_revert_cancel_error(&mut self) {
         if matches!(self.pending_error, Some(StreamError::NoError)) {
             self.pending_error = None;
         }
     }
 
     fn recv_try_set_err(&mut self) {
-        match self.recv_state {
-            State::Open => {
-                self.recv_state = State::Error;
-                self.recv_wake();
-            }
-            State::Cancel => self.recv_state = State::Close,
-            _ => {}
+        if self.recv_state.is_open() {
+            self.recv_state = State::Error;
+            self.recv_wake();
         }
     }
 
     fn recv_push_frame(&mut self, buffer: &mut FrameBuffer, frame: Frame, end_stream: bool) {
-        self.queue.push_back(buffer, frame);
         if end_stream {
             self.recv_state = State::Eof;
         }
+
+        if frame.data_ref().is_none_or(|d| !d.is_empty()) {
+            self.queue.push_back(buffer, frame);
+        } else if !end_stream {
+            return;
+        }
+
         self.recv_wake();
     }
 
@@ -364,9 +350,6 @@ pub(super) enum TryRemove {
     Keep,
     // graceful removal.
     Remove,
-    // act the same as Keep variant.
-    // AND observer must send Reason with Reset frame and send to peer
-    ResetKeep(StreamError),
     // act the same as Remove variant.
     // AND observer must send Reason with Reset frame and send to peer
     ResetRemove(StreamError),
@@ -400,8 +383,6 @@ pub(super) enum RecvData {
 // lifecycle state of Recv and Send
 enum State {
     Open,
-    // for recv only
-    Cancel,
     // for recv only
     Eof,
     Error,

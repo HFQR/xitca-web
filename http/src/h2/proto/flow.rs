@@ -20,7 +20,7 @@ use super::{
     error::Error as ProtoError,
     frame::{
         data::Data,
-        headers::{Headers, ResponsePseudo},
+        headers::{Headers, Pseudo, ResponsePseudo},
         ping::Ping,
         reason::Reason,
         reset::Reset,
@@ -179,7 +179,7 @@ impl FlowControl {
 
     fn inline_remove_stream(&mut self, id: StreamId) -> Result<(), Error> {
         if let Some(stream) = self.stream_map.get_mut(&id) {
-            stream.promote_cancel_to_close_recv();
+            stream.try_revert_cancel_error();
             let remove = stream.try_remove();
             self.remove_stream(id, remove)?;
         };
@@ -190,7 +190,6 @@ impl FlowControl {
     fn remove_stream(&mut self, id: StreamId, remove: TryRemove) -> Result<(), StreamError> {
         let res = match remove {
             TryRemove::Keep => return Ok(()),
-            TryRemove::ResetKeep(err) => return Err(err),
             TryRemove::ResetRemove(err) => Err(err),
             TryRemove::Remove => Ok(()),
         };
@@ -224,10 +223,13 @@ impl FlowControl {
         let (pseudo, headers) = headers.into_parts();
 
         if !self.last_stream_id.check_idle(id) {
-            let stream = self
-                .stream_map
-                .get_mut(&id)
-                .ok_or(Error::GoAway(Reason::STREAM_CLOSED))?;
+            let Some(stream) = self.stream_map.get_mut(&id) else {
+                return if pseudo != Pseudo::default() || !end_stream {
+                    Err(Error::GoAway(Reason::PROTOCOL_ERROR))
+                } else {
+                    Ok(None)
+                };
+            };
 
             // pseudo is not checked for legitmacy and ignored when receiving trailers.
 
@@ -336,10 +338,10 @@ impl FlowControl {
         let flow_len = RecvWindow::new(flow_len);
         self.recv_window_dec(flow_len)?;
 
-        let stream = self.stream_map.get_mut(&id).ok_or_else(|| {
+        let Some(stream) = self.stream_map.get_mut(&id) else {
             self.encode.connection_window_update(flow_len);
-            Error::Reset(Reason::STREAM_CLOSED)
-        })?;
+            return Ok(());
+        };
 
         let end_stream = data.is_end_stream();
         let data = data.into_payload();

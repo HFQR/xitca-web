@@ -149,15 +149,10 @@ impl TransferCoding {
         Self::Upgrade
     }
 
-    /// Check if Self is in EOF state. An EOF state means TransferCoding is ended gracefully
-    /// and can not decode any value. See [TransferCoding::decode] for detail.
+    /// Check if Self is in EOF state.
     #[inline]
-    pub fn is_eof(&self) -> bool {
-        match self {
-            Self::Eof => true,
-            Self::EncodeChunked => unreachable!("TransferCoding can't decide eof state when encoding chunked data"),
-            _ => false,
-        }
+    pub const fn is_eof(&self) -> bool {
+        matches!(self, Self::Eof)
     }
 
     #[inline]
@@ -433,7 +428,8 @@ impl TransferCoding {
         W: H1BufWrite,
     {
         match *self {
-            Self::Eof | Self::Upgrade | Self::Length(0) => {}
+            Self::Eof | Self::Upgrade => return,
+            Self::Length(0) => {}
             Self::EncodeChunked => match trailers {
                 Some(trailers) => buf.write_buf_trailers(trailers),
                 None => buf.write_buf_static(b"0\r\n\r\n"),
@@ -441,6 +437,7 @@ impl TransferCoding {
             Self::Length(n) => unreachable!("UnexpectedEof for Length Body with {} remaining", n),
             _ => unreachable!(),
         }
+        *self = Self::Eof;
     }
 
     /// decode body. See [ChunkResult] for detailed outcome.

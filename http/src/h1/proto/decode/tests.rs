@@ -140,3 +140,14 @@ fn transfer_encoding() {
         "transfer coding is not decoded to chunked"
     );
 }
+
+#[test]
+fn header_name_over_u16_max_returns_error() {
+    let mut ctx = Context::<_, 4>::new(&());
+    let mut buf = BytesMut::from(&b"GET / HTTP/1.1\r\n"[..]);
+    buf.extend_from_slice(&vec![b'a'; 65_536]);
+    buf.extend_from_slice(b": v\r\n\r\n");
+
+    let err = ctx.decode_head::<{ 1024 * 1024 }>(&mut buf).unwrap_err();
+    assert!(matches!(err, ProtoError::HeaderName));
+}

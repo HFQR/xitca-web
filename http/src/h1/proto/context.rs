@@ -28,6 +28,8 @@ impl ContextState {
     const CLOSE: u8 = 0b_1000;
     // Enable when current request is HTTP/1.0.
     const HTTP_10: u8 = 0b1_0000;
+    // Enable when current response body is skipped.
+    const SKIP_BODY: u8 = 0b10_0000;
 
     const fn new() -> Self {
         Self(0)
@@ -145,6 +147,12 @@ impl<'a, D, const HEADER_LIMIT: usize> Context<'a, D, HEADER_LIMIT> {
         self.state.remove(ContextState::CLOSE)
     }
 
+    /// Set Context's state to skip response body.
+    #[inline]
+    pub fn set_skip_body(&mut self) {
+        self.state.insert(ContextState::SKIP_BODY)
+    }
+
     /// Get expect header state.
     #[inline]
     pub const fn is_expect_header(&self) -> bool {
@@ -173,6 +181,12 @@ impl<'a, D, const HEADER_LIMIT: usize> Context<'a, D, HEADER_LIMIT> {
     #[inline]
     pub const fn is_connection_closed(&self) -> bool {
         self.state.contains(ContextState::CLOSE)
+    }
+
+    /// Return true if response body is skipped.
+    #[inline]
+    pub const fn is_skip_body(&self) -> bool {
+        self.state.contains(ContextState::SKIP_BODY)
     }
 
     /// Get remote socket address context associated with.

@@ -35,20 +35,7 @@ pub(super) fn body<Io>(
 where
     Io: AsyncBufRead + AsyncBufWrite + 'static,
 {
-    let size = match decoder {
-        TransferCoding::Length(len) => SizeHint::Exact(len),
-        TransferCoding::Eof => SizeHint::None,
-        _ => SizeHint::Unknown,
-    };
-
-    let body = BodyInner {
-        io,
-        decoder: Decoder {
-            decoder,
-            limit,
-            read_buf,
-        },
-    };
+    let body = BodyIo { io, read_buf };
 
     let state = if is_expect {
         State::ExpectWrite {
@@ -62,7 +49,8 @@ where
     };
 
     RequestBody::Boxed(BoxBody::new(BodyReader {
-        size,
+        decoder,
+        limit,
         chunk_read,
         state,
     }))
@@ -73,7 +61,7 @@ pin_project! {
     #[project_replace = StateProjReplace]
     enum State<Io, FutC, FutE> {
         Body {
-            body: BodyInner<Io>
+            body: BodyIo<Io>
         },
         ChunkRead {
             #[pin]
@@ -89,34 +77,33 @@ pin_project! {
 
 pin_project! {
     struct BodyReader<Io, F, FutC, FutE> {
-        size: SizeHint,
+        decoder: TransferCoding,
+        limit: usize,
         chunk_read: F,
         #[pin]
         state: State<Io, FutC, FutE>
     }
 }
 
-struct BodyInner<Io> {
+struct BodyIo<Io> {
     io: NotifierIo<Io>,
-    decoder: Decoder,
+    read_buf: BytesMut,
 }
 
-async fn chunk_read<Io>(mut body: BodyInner<Io>) -> io::Result<(usize, BodyInner<Io>)>
+async fn chunk_read<Io>(BodyIo { io, read_buf }: BodyIo<Io>) -> io::Result<(usize, BodyIo<Io>)>
 where
     Io: AsyncBufRead,
 {
-    let (res, r_buf) = body.decoder.read_buf.split().read(body.io.io()).await;
-    body.decoder.read_buf.unsplit(r_buf);
-    let read = res?;
-    Ok((read, body))
+    let (res, read_buf) = read_buf.read(io.io()).await;
+    res.map(|read| (read, BodyIo { io, read_buf }))
 }
 
 impl<Io, F, FutC, FutE> Body for BodyReader<Io, F, FutC, FutE>
 where
     Io: AsyncBufRead,
-    F: Fn(BodyInner<Io>) -> FutC,
-    FutC: Future<Output = io::Result<(usize, BodyInner<Io>)>>,
-    FutE: Future<Output = io::Result<BodyInner<Io>>>,
+    F: Fn(BodyIo<Io>) -> FutC,
+    FutC: Future<Output = io::Result<(usize, BodyIo<Io>)>>,
+    FutE: Future<Output = io::Result<BodyIo<Io>>>,
 {
     type Data = Bytes;
     type Error = BodyError;
@@ -125,78 +112,72 @@ where
     fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let mut this = self.project();
         loop {
-            match this.state.as_mut().project() {
-                StateProj::Body { body } => {
-                    match body.decoder.decode() {
-                        ChunkResult::Ok(bytes) => return Poll::Ready(Some(Ok(Frame::Data(bytes)))),
-                        ChunkResult::Trailers(trailers) => return Poll::Ready(Some(Ok(Frame::Trailers(trailers)))),
-                        ChunkResult::Err(e) => return Poll::Ready(Some(Err(e.into()))),
-                        ChunkResult::InsufficientData => body.decoder.limit_check()?,
-                        _ => return Poll::Ready(None),
+            let err = match this.state.as_mut().project() {
+                StateProj::Body { body } => match this.decoder.decode(&mut body.read_buf) {
+                    ChunkResult::Ok(bytes) => return Poll::Ready(Some(Ok(Frame::Data(bytes)))),
+                    ChunkResult::Trailers(trailers) => return Poll::Ready(Some(Ok(Frame::Trailers(trailers)))),
+                    ChunkResult::InsufficientData if body.read_buf.len() >= *this.limit => {
+                        Some(limit_err(body.read_buf.len(), *this.limit))
                     }
-
-                    let StateProjReplace::Body { body } = this.state.as_mut().project_replace(State::None) else {
-                        unreachable!()
-                    };
-                    this.state.as_mut().project_replace(State::ChunkRead {
-                        fut: (this.chunk_read)(body),
-                    });
-                }
-                StateProj::ChunkRead { fut } => {
-                    let (read, body) = ready!(fut.poll(cx))?;
-                    if read == 0 {
-                        this.state.as_mut().project_replace(State::None);
-                        return Poll::Ready(None);
+                    ChunkResult::InsufficientData => {
+                        let StateProjReplace::Body { body } = this.state.as_mut().project_replace(State::None) else {
+                            unreachable!()
+                        };
+                        this.state.set(State::ChunkRead {
+                            fut: (this.chunk_read)(body),
+                        });
+                        continue;
                     }
-                    this.state.as_mut().project_replace(State::Body { body });
-                }
-                StateProj::ExpectWrite { fut } => {
-                    let body = ready!(fut.poll(cx))?;
-                    this.state.as_mut().project_replace(State::ChunkRead {
-                        fut: (this.chunk_read)(body),
-                    });
-                }
+                    ChunkResult::Err(e) => Some(e),
+                    _ => {
+                        body.io.notify(mem::take(&mut body.read_buf));
+                        None
+                    }
+                },
+                StateProj::ChunkRead { fut } => match ready!(fut.poll(cx)) {
+                    Ok((0, _)) => (!this.decoder.is_upgrade()).then(|| io::ErrorKind::UnexpectedEof.into()),
+                    Ok((_, body)) => {
+                        this.state.set(State::Body { body });
+                        continue;
+                    }
+                    Err(e) => Some(e),
+                },
+                StateProj::ExpectWrite { fut } => match ready!(fut.poll(cx)) {
+                    Ok(body) => {
+                        this.state.set(State::Body { body });
+                        continue;
+                    }
+                    Err(e) => Some(e),
+                },
                 StateProj::None => return Poll::Ready(None),
-            }
+            };
+
+            this.decoder.set_eof();
+            this.state.set(State::None);
+            return Poll::Ready(err.map(|e| Err(e.into())));
         }
     }
 
     #[inline]
+    fn is_end_stream(&self) -> bool {
+        matches!(self.state, State::None)
+    }
+
+    #[inline]
     fn size_hint(&self) -> SizeHint {
-        self.size
-    }
-}
-
-impl<Io> Drop for BodyInner<Io> {
-    fn drop(&mut self) {
-        if self.decoder.decoder.is_eof() {
-            let buf = mem::take(&mut self.decoder.read_buf);
-            self.io.notify(buf);
+        match self.decoder {
+            TransferCoding::Length(len) => SizeHint::Exact(len),
+            TransferCoding::Eof | TransferCoding::Corrupted => SizeHint::None,
+            _ => SizeHint::Unknown,
         }
     }
 }
 
-struct Decoder {
-    decoder: TransferCoding,
-    limit: usize,
-    read_buf: BytesMut,
+#[cold]
+#[inline(never)]
+fn limit_err(len: usize, limit: usize) -> io::Error {
+    io::Error::other(format!("READ_BUF_LIMIT reached: {{ limit: {limit}, length: {len} }}"))
 }
 
-impl Decoder {
-    fn decode(&mut self) -> ChunkResult {
-        self.decoder.decode(&mut self.read_buf)
-    }
-
-    fn limit_check(&self) -> io::Result<()> {
-        if self.read_buf.len() < self.limit {
-            return Ok(());
-        }
-
-        let msg = format!(
-            "READ_BUF_LIMIT reached: {{ limit: {}, length: {} }}",
-            self.limit,
-            self.read_buf.len()
-        );
-        Err(io::Error::other(msg))
-    }
-}
+#[cfg(test)]
+mod tests;
