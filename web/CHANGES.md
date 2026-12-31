@@ -1,4 +1,7 @@
 # unreleased 0.9.0
+## Add
+- add `HttpServer::shutdown_timeout` to configure how long workers wait for in-flight requests during graceful shutdown
+
 ## Change
 - update `xitca-http` to `0.10.0`
 - update `xitca-io` to `0.7.0`
