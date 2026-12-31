@@ -29,7 +29,7 @@ impl LastStreamId {
     /// return true when it's an idle id (higher than last stream id)
     pub(crate) fn check_idle(self, id: StreamId) -> bool {
         match self {
-            Self::Incrementable(last_id) | Self::GoAway(last_id) => id > last_id,
+            Self::Incrementable(last_id) | Self::GoAway(last_id) => id.is_server_initiated() || id > last_id,
         }
     }
 

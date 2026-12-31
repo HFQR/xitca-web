@@ -497,3 +497,41 @@ fn empty_data_frames_are_not_queued_or_woken() {
         Poll::Ready(None)
     ));
 }
+
+#[test]
+fn smaller_or_even_stream_id_request_headers_return_protocol_error() {
+    let mut settings = Settings::default();
+    settings.set_initial_window_size(Some(65_535));
+    settings.set_max_concurrent_streams(Some(4));
+    let mut flow = FlowControl::new(&settings);
+    flow.init(settings);
+
+    let req_headers = |raw_id: u32| {
+        let id = StreamId::from(raw_id);
+        let pseudo = Pseudo::request(Method::GET, "http://localhost/".parse().unwrap(), None);
+        let mut h = Headers::new(id, pseudo, HeaderMap::new());
+        h.set_end_stream();
+        (id, h)
+    };
+
+    let (id5, h5) = req_headers(5);
+    assert!(matches!(flow.recv_header(id5, h5), Ok(Some(_))));
+
+    // h2spec 5.1.1/2: stream ID numerically smaller than previous -> GOAWAY(PROTOCOL_ERROR).
+    let (id3, h3) = req_headers(3);
+    assert!(matches!(
+        flow.recv_header(id3, h3),
+        Err(Error::GoAway(Reason::PROTOCOL_ERROR))
+    ));
+
+    // Even stream ID lower than last_stream_id remains idle -> GOAWAY(PROTOCOL_ERROR).
+    let (id2, h2) = req_headers(2);
+    assert!(matches!(
+        flow.recv_header(id2, h2),
+        Err(Error::GoAway(Reason::PROTOCOL_ERROR))
+    ));
+    assert!(matches!(
+        flow.recv_data(Data::new(id2, Bytes::new())),
+        Err(Error::GoAway(Reason::PROTOCOL_ERROR))
+    ));
+}

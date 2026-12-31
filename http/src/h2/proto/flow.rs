@@ -20,7 +20,7 @@ use super::{
     error::Error as ProtoError,
     frame::{
         data::Data,
-        headers::{Headers, ResponsePseudo},
+        headers::{Headers, Pseudo, ResponsePseudo},
         ping::Ping,
         reason::Reason,
         reset::Reset,
@@ -224,7 +224,11 @@ impl FlowControl {
 
         if !self.last_stream_id.check_idle(id) {
             let Some(stream) = self.stream_map.get_mut(&id) else {
-                return Ok(None);
+                return if pseudo != Pseudo::default() || !end_stream {
+                    Err(Error::GoAway(Reason::PROTOCOL_ERROR))
+                } else {
+                    Ok(None)
+                };
             };
 
             // pseudo is not checked for legitmacy and ignored when receiving trailers.

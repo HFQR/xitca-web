@@ -614,7 +614,7 @@ fn untrack_block_not_in_map() {
 fn untrack_block_wrong_count() {
     let mut table = tracked_table(42);
     table.track_blocks.entry(42).and_modify(|x| {
-        x.get_mut(0).unwrap().entry(2).and_modify(|c| *c += 1);
+        x.front_mut().unwrap().entry(2).and_modify(|c| *c += 1);
     });
     assert_eq!(table.untrack_block(42), Err(Error::InvalidTrackingCount));
 }
