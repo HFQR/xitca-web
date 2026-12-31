@@ -81,8 +81,17 @@ mod inner {
         // Wait until the server thread has called .build() and is listening.
         rx.recv().unwrap();
 
+        // Positive target list covering all of h2spec except `http2/5.1/{8,9,11,12}`,
+        // which assert RFC 7540 §5.1's `MUST STREAM_CLOSED` on closed-stream DATA/HEADERS
+        // (relaxed to `MAY` with minimal processing + discard in RFC 9113 §5.1).
+        const SECTIONS: &str = "generic hpack http2/3 http2/4 \
+            http2/5.1/1 http2/5.1/2 http2/5.1/3 http2/5.1/4 http2/5.1/5 http2/5.1/6 http2/5.1/7 \
+            http2/5.1/10 http2/5.1/13 http2/5.1.1 http2/5.1.2 http2/5.3 http2/5.4 http2/5.5 \
+            http2/6 http2/7 http2/8";
+
         let status = Command::new("h2spec")
             .args(["-p", &port.to_string(), "-h", "127.0.0.1", "--timeout", "10"])
+            .args(SECTIONS.split_whitespace())
             .status()
             .expect("h2spec binary not found — see top-of-file comment for install instructions");
 

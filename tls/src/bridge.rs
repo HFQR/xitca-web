@@ -34,12 +34,12 @@ impl SyncBridge {
         }
     }
 
-    pub(crate) fn take_write_buf(&mut self) -> BytesMut {
-        self.write_buf.take().expect(POLL_TO_COMPLETE)
+    pub(crate) fn take_write_buf(&mut self) -> io::Result<BytesMut> {
+        self.write_buf.take().ok_or_else(crate::poll_to_complete_err)
     }
 
-    pub(crate) fn take_read_buf(&mut self) -> BytesMut {
-        self.read_buf.take().expect(POLL_TO_COMPLETE)
+    pub(crate) fn take_read_buf(&mut self) -> io::Result<BytesMut> {
+        self.read_buf.take().ok_or_else(crate::poll_to_complete_err)
     }
 
     pub(crate) fn set_read_buf(&mut self, buf: BytesMut) {
@@ -53,7 +53,7 @@ impl SyncBridge {
 
 impl io::Read for SyncBridge {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let read_buf = self.read_buf.as_mut().expect(POLL_TO_COMPLETE);
+        let read_buf = self.read_buf.as_mut().ok_or_else(crate::poll_to_complete_err)?;
         if read_buf.is_empty() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
@@ -66,7 +66,10 @@ impl io::Read for SyncBridge {
 
 impl io::Write for SyncBridge {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.write_buf.as_mut().expect(POLL_TO_COMPLETE).extend_from_slice(buf);
+        self.write_buf
+            .as_mut()
+            .ok_or_else(crate::poll_to_complete_err)?
+            .extend_from_slice(buf);
         Ok(buf.len())
     }
 
@@ -77,7 +80,7 @@ impl io::Write for SyncBridge {
 
 /// Read ciphertext from the network into `bridge.read_buf`.
 pub(crate) async fn fill_read_buf(io: &impl AsyncBufRead, bridge: &mut SyncBridge) -> io::Result<()> {
-    let mut buf = bridge.take_read_buf();
+    let mut buf = bridge.take_read_buf()?;
     let len = buf.len();
     buf.reserve(4096);
 
@@ -93,7 +96,7 @@ pub(crate) async fn fill_read_buf(io: &impl AsyncBufRead, bridge: &mut SyncBridg
 
 /// Drain all ciphertext from `bridge.write_buf` to the network.
 pub(crate) async fn drain_write_buf(io: &impl AsyncBufWrite, bridge: &mut SyncBridge) -> io::Result<()> {
-    let buf = bridge.take_write_buf();
+    let buf = bridge.take_write_buf()?;
 
     let (res, buf) = drain_write(io, buf).await;
     bridge.set_write_buf(buf);
@@ -128,4 +131,23 @@ pub(crate) unsafe fn spare_capacity_mut(buf: &mut impl BoundedBufMut) -> &mut [u
     unsafe { core::slice::from_raw_parts_mut(buf.stable_mut_ptr().add(init), total - init) }
 }
 
-const POLL_TO_COMPLETE: &str = "previous call to future didn't polled to completion";
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+
+    use super::*;
+
+    #[test]
+    fn missing_buffers_return_broken_pipe_instead_of_panicking() {
+        let mut bridge = SyncBridge::new();
+        let _r = bridge.take_read_buf().unwrap();
+        let _w = bridge.take_write_buf().unwrap();
+
+        assert_eq!(bridge.take_read_buf().unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(bridge.take_write_buf().unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+
+        let mut buf = [0u8; 8];
+        assert_eq!(bridge.read(&mut buf).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(bridge.write(b"hi").unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    }
+}

@@ -52,9 +52,6 @@ impl<S, B> From<io::Error> for Error<S, B> {
         use io::ErrorKind;
         match e.kind() {
             ErrorKind::ConnectionReset | ErrorKind::UnexpectedEof | ErrorKind::WriteZero => Self::Closed,
-            ErrorKind::WouldBlock | ErrorKind::Interrupted => {
-                unreachable!("non-blocking I/O must not emit WouldBlock/Interrupted error")
-            }
             _ => Self::Io(e),
         }
     }

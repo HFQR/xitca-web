@@ -37,6 +37,7 @@ macro_rules! trait_impl {
                     match self.try_read(&mut spare[written..]) {
                         Ok(0) => break Ok(written),
                         Ok(n) => written += n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             if written > 0 {
                                 break Ok(written);
@@ -75,6 +76,7 @@ macro_rules! trait_impl {
                     match self.try_write(&data[written..]) {
                         Ok(0) => break Ok(written),
                         Ok(n) => written += n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             if written > 0 {
                                 break Ok(written);

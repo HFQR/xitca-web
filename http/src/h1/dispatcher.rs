@@ -156,6 +156,10 @@ where
                 let mut body = pin!(body);
 
                 let trailers = loop {
+                    if encoder.is_eof() {
+                        break None;
+                    }
+
                     let res = poll_fn(|cx| match body.as_mut().poll_frame(cx) {
                         Poll::Ready(res) => Poll::Ready(SelectOutput::A(res)),
                         Poll::Pending if write_buf.is_empty() => Poll::Pending,
@@ -180,7 +184,7 @@ where
                     let (res_io, w_buf) = write_buf.write(self.io.io()).await;
                     write_buf = w_buf;
 
-                    if let Some(e) = res.err().or_else(|| res_io.err().map(Error::Io)) {
+                    if let Some(e) = res.err().or_else(|| res_io.err().map(Error::from)) {
                         return (Err(e), read_buf, write_buf);
                     }
                 };

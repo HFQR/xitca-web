@@ -2,9 +2,26 @@ use super::*;
 
 use core::task::Waker;
 
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::Wake,
+};
+
 use crate::bytes::{Buf, BufMut};
 
 use super::super::frame::{head, headers::Pseudo, settings};
+
+#[derive(Default)]
+struct WakeCount(AtomicUsize);
+
+impl Wake for WakeCount {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 fn window_updates(flow: &mut FlowControl) -> Vec<(u32, u32)> {
     let mut buf = BytesMut::new();
@@ -163,7 +180,7 @@ fn body_drop_returns_unread_credit_without_counting_consumption_twice() {
                         let expected = unread + if encode_before_drop { 0 } else { consumed };
                         assert_connection_update(&mut flow, expected as u32);
                         assert_eq!(flow.recv_connection_window.value(), 65_535);
-                        assert_eq!(flow.stream_map.contains_key(&id), !end_before_drop);
+                        assert!(!flow.stream_map.contains_key(&id));
 
                         // A reset after Drop may remove the retained stream,
                         // but must not return its already-released credit again.
@@ -204,9 +221,9 @@ fn body_drop_and_later_data_return_disjoint_credit() {
             assert_connection_update(&mut flow, 2304 + if encode_before_data { 0 } else { 1024 });
             assert_eq!(flow.recv_connection_window.value(), 65_535);
 
-            // Even after removal, a rejected frame must return its own credit.
+            // Even after removal, a discarded frame must return its own credit.
             let res = flow.recv_data(Data::new(id, Bytes::from(vec![0; 128])));
-            assert!(matches!(res, Err(Error::Reset(Reason::STREAM_CLOSED))));
+            assert!(res.is_ok());
             assert_connection_update(&mut flow, 128);
             assert_eq!(flow.recv_connection_window.value(), 65_535);
         }
@@ -356,23 +373,6 @@ fn stream_updates_keep_consumption_threshold() {
 
 #[test]
 fn consuming_body_wakes_writer_and_coalesces_wakeups() {
-    use std::{
-        sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        },
-        task::Wake,
-    };
-
-    #[derive(Default)]
-    struct WakeCount(AtomicUsize);
-
-    impl Wake for WakeCount {
-        fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
     let wakes = Arc::new(WakeCount::default());
     let waker = Waker::from(wakes.clone());
     let mut cx = Context::from_waker(&waker);
@@ -433,4 +433,67 @@ fn body_drop_credit_can_share_the_startup_window_update() {
         settings::MAX_INITIAL_WINDOW_SIZE as u32
     );
     assert_connection_update(&mut flow, 0);
+}
+
+#[test]
+fn early_body_drop_frees_concurrency_slot_and_absorbs_late_data() {
+    let mut flow = new_flow(65_535);
+
+    for raw_id in [1, 3] {
+        let id = StreamId::from(raw_id);
+        receive(&mut flow, raw_id, 1024);
+        flow.request_body_drop(id);
+        flow.response_task_done(id).unwrap();
+    }
+    assert!(flow.stream_map.is_empty());
+    assert_connection_update(&mut flow, 2048);
+
+    for n in 0..25u32 {
+        let raw_id = 5 + n * 2;
+        let id = StreamId::from(raw_id);
+        let pseudo = Pseudo::request(Method::POST, "http://localhost/upload".parse().unwrap(), None);
+        assert!(matches!(
+            flow.recv_header(id, Headers::new(id, pseudo, HeaderMap::new())),
+            Ok(Some(_))
+        ));
+        receive(&mut flow, raw_id, 512);
+        flow.request_body_drop(id);
+        flow.response_task_done(id).unwrap();
+        assert!(flow.stream_map.is_empty());
+
+        receive(&mut flow, raw_id, 256);
+        let mut trailers = Headers::new(id, Pseudo::default(), HeaderMap::new());
+        trailers.set_end_stream();
+        assert!(flow.recv_header(id, trailers).is_ok());
+        assert_eq!(window_updates(&mut flow), [(0, 768)]);
+        assert_eq!(flow.recv_connection_window.value(), 65_535);
+    }
+}
+
+#[test]
+fn empty_data_frames_are_not_queued_or_woken() {
+    let wakes = Arc::new(WakeCount::default());
+    let waker = Waker::from(wakes.clone());
+    let mut cx = Context::from_waker(&waker);
+
+    let mut flow = new_flow(65_535);
+    let id = StreamId::from(1);
+    let mut pending = RecvWindow::ZERO;
+
+    assert!(flow.poll_stream_frame(&id, &mut pending, &mut cx).is_pending());
+
+    for _ in 0..1000 {
+        assert!(flow.recv_data(Data::new(id, Bytes::new())).is_ok());
+    }
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+    assert!(flow.poll_stream_frame(&id, &mut pending, &mut cx).is_pending());
+
+    let mut end = Data::new(id, Bytes::new());
+    end.set_end_stream(true);
+    assert!(flow.recv_data(end).is_ok());
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+    assert!(matches!(
+        flow.poll_stream_frame(&id, &mut pending, &mut cx),
+        Poll::Ready(None)
+    ));
 }

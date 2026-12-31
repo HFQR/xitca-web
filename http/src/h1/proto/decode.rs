@@ -115,8 +115,9 @@ impl<D, const MAX_HEADERS: usize> Context<'_, D, MAX_HEADERS> {
         slice: &Bytes,
         version: Version,
     ) -> Result<(), ProtoError> {
-        let name = HeaderName::from_bytes(&slice[idx.name.0..idx.name.1]).unwrap();
-        let value = HeaderValue::from_maybe_shared(slice.slice(idx.value.0..idx.value.1)).unwrap();
+        let name = HeaderName::from_bytes(&slice[idx.name.0..idx.name.1]).map_err(|_| ProtoError::HeaderName)?;
+        let value = HeaderValue::from_maybe_shared(slice.slice(idx.value.0..idx.value.1))
+            .map_err(|_| ProtoError::HeaderValue)?;
 
         match name {
             TRANSFER_ENCODING => {

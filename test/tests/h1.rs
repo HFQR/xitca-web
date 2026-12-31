@@ -6,7 +6,7 @@ use std::{
 
 use xitca_client::Client;
 use xitca_http::{
-    body::{BodyExt, Frame, ResponseBody},
+    body::{BodyExt, Frame, ResponseBody, StreamDataBody},
     bytes::{Bytes, BytesMut},
     h1,
     http::{
@@ -269,6 +269,65 @@ async fn h1_keepalive() -> Result<(), Error> {
     Ok(())
 }
 
+#[tokio::test]
+async fn h1_truncated_post_body_does_not_panic() -> Result<(), Error> {
+    use std::net::Shutdown;
+
+    let mut handle = test_h1_server(fn_service(handle))?;
+
+    {
+        let mut stream = TcpStream::connect(handle.addr())?;
+        stream.write_all(
+            b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\nContent-Type: text/plain\r\n\r\nhello",
+        )?;
+        stream.shutdown(Shutdown::Write)?;
+        let mut buf = [0u8; 256];
+        let _ = stream.read(&mut buf);
+    }
+
+    // Server worker must remain healthy and serve subsequent requests.
+    let c = Client::new();
+    let server_url = format!("http://{}/", handle.ip_port_string());
+    let res = c.get(&server_url).version(Version::HTTP_11).send().await?;
+    assert_eq!(res.status().as_u16(), 200);
+    assert_eq!(res.string().await?, "GET Response");
+
+    handle.try_handle()?.stop(true);
+    handle.await?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn h1_chunked_client_post() -> Result<(), Error> {
+    let mut handle = test_h1_server(fn_service(handle))?;
+    let server_url = format!("http://{}/chunked", handle.ip_port_string());
+
+    let chunks = vec![
+        Ok::<_, std::io::Error>(Bytes::from_static(b"hello ")),
+        Ok(Bytes::from_static(b"chunked")),
+    ];
+    // Wrap in an unbounded stream so SizeHint is Unknown (triggers Transfer-Encoding: chunked).
+    let stream = futures_util::stream::unfold(chunks.into_iter(), |mut iter| async move {
+        iter.next().map(|item| (item, iter))
+    });
+
+    let c = Client::new();
+    let res = c
+        .post(&server_url)
+        .version(Version::HTTP_11)
+        .body(StreamDataBody::new(stream))
+        .send()
+        .await?;
+    assert_eq!(res.status().as_u16(), 200);
+    assert_eq!(res.string().await?, "hello chunked");
+
+    handle.try_handle()?.stop(true);
+    handle.await?;
+
+    Ok(())
+}
+
 async fn handle(req: Request<RequestExt<h1::RequestBody>>) -> Result<Response<ResponseBody>, Error> {
     match (req.method(), req.uri().path()) {
         (&Method::GET, "/") | (&Method::HEAD, "/") => Ok(Response::new(Bytes::from("GET Response").into())),
@@ -305,6 +364,7 @@ async fn handle(req: Request<RequestExt<h1::RequestBody>>) -> Result<Response<Re
 
             Ok(Response::new(Bytes::new().into()))
         }
+        (&Method::POST, "/chunked") => Ok(Response::new(ResponseBody::boxed(req.into_body()))),
         (&Method::GET, "/close_connection") => {
             let mut res = Response::new(Bytes::new().into());
             res.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
