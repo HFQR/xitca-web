@@ -85,6 +85,14 @@ where
         self
     }
 
+    /// Set how many seconds workers have to finish in-flight requests during graceful shutdown.
+    ///
+    /// The default is 30 seconds. Set this to 0 to stop without waiting for pending requests.
+    pub fn shutdown_timeout(mut self, secs: u64) -> Self {
+        self.builder = self.builder.shutdown_timeout(secs);
+        self
+    }
+
     pub fn backlog(mut self, num: u32) -> Self {
         self.builder = self.builder.backlog(num);
         self
@@ -417,5 +425,54 @@ where
                 .config
                 .mutate_const_generic::<HEADER_LIMIT2, READ_BUF_LIMIT2, WRITE_BUF_LIMIT2>(),
         }
+    }
+}
+
+#[cfg(all(test, feature = "http1", not(target_family = "wasm")))]
+mod test {
+    use std::{
+        future::pending,
+        io::{self, Write},
+        net::{TcpListener, TcpStream},
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    use crate::{App, handler::handler_service, route::get};
+
+    #[test]
+    fn shutdown_timeout_limits_graceful_stop_with_pending_request() -> io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let (tx, rx) = mpsc::channel();
+        let handler = handler_service(move || {
+            tx.send(()).unwrap();
+            pending::<&'static str>()
+        });
+        let mut server = App::new()
+            .at("/", get(handler))
+            .serve()
+            .disable_signal()
+            .worker_threads(1)
+            .max_request_headers::<16>()
+            .shutdown_timeout(1)
+            .listen(listener)?
+            .run();
+        let handle = server.handle()?;
+
+        let mut client = TcpStream::connect(addr)?;
+        client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
+        rx.recv_timeout(Duration::from_secs(5)).expect("handler did not start");
+
+        let start = Instant::now();
+        handle.stop(true);
+        server.wait()?;
+        let elapsed = start.elapsed();
+        assert!(elapsed >= Duration::from_secs(1), "stopped too early: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "ignored shutdown timeout: {elapsed:?}"
+        );
+        Ok(())
     }
 }
