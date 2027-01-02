@@ -1,10 +1,22 @@
 # unreleased 0.10.0
+## Add
+- add `runtime::{Runtime, TaskHandle, Timer}` traits and `HttpServiceBuilder::with_runtime`
+- add `error::TimeoutError::Cancel`
+- `date` module is available without `runtime` feature
+
 ## Change
+- add trailing runtime generic param (default to `runtime::TokioRuntime`) to `HttpServiceBuilder`, `HttpService`, `h1::H1Service` and `h2::H2Service`
+- `tls::{NoOpTlsAcceptorBuilder, NoOpTlsAcceptorService}` require `runtime` feature
+- change `date::DateTime::now` and `date::DateTimeState::now` from `tokio::time::Instant` to `std::time::Instant`
+- update default `HttpServiceConfig` timeouts (`keep_alive_timeout` to `75s`, `request_head_timeout` to `65s`, `tls_accept_timeout` to `15s`) and close idle HTTP/2 connections with `GOAWAY(NO_ERROR)` after `keep_alive_timeout`
 - update `xitca-io` to `0.7.0`
 - update `xitca-router` to `0.5.0`. `util::service::router::Params::into_iter` yields `xitca_router::params::ParamStr` pairs
 - update `xitca-server` to `0.8.0`
 - update `xitca-tls` to `0.7.0`
 - update `xitca-unsafe-collection` to `0.3.0`
+
+## Remove
+- remove `date::DateTimeService` and `h1::Dispatcher` from public export
 
 # 0.9.8
 ## Fix

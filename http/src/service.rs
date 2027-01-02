@@ -12,8 +12,9 @@ use super::{
     bytes::{Bytes, BytesMut},
     config::HttpServiceConfig,
     date::{DateTime, DateTimeService},
-    error::{HttpServiceError, TimeoutError},
+    error::HttpServiceError,
     http::{Request, RequestExt, Response},
+    runtime::{Runtime, TokioRuntime},
     util::timer::{KeepAlive, Timeout},
     version::AsVersion,
 };
@@ -116,62 +117,78 @@ pub struct HttpService<
     const HEADER_LIMIT: usize,
     const READ_BUF_LIMIT: usize,
     const WRITE_BUF_LIMIT: usize,
+    R: Runtime = TokioRuntime,
 > {
     pub(crate) config: HttpServiceConfig<HEADER_LIMIT, READ_BUF_LIMIT, WRITE_BUF_LIMIT>,
-    pub(crate) date: DateTimeService,
+    pub(crate) date: DateTimeService<R::TaskHandle>,
     pub(crate) service: S,
     pub(crate) tls_acceptor: A,
+    pub(crate) rt: R,
     _marker: PhantomData<(V, Io, St)>,
 }
 
-impl<V, Io, St, S, A, const HEADER_LIMIT: usize, const READ_BUF_LIMIT: usize, const WRITE_BUF_LIMIT: usize>
-    HttpService<V, Io, St, S, A, HEADER_LIMIT, READ_BUF_LIMIT, WRITE_BUF_LIMIT>
+impl<V, Io, St, S, A, const HEADER_LIMIT: usize, const READ_BUF_LIMIT: usize, const WRITE_BUF_LIMIT: usize, R>
+    HttpService<V, Io, St, S, A, HEADER_LIMIT, READ_BUF_LIMIT, WRITE_BUF_LIMIT, R>
+where
+    R: Runtime,
 {
     pub(crate) fn new(
         config: HttpServiceConfig<HEADER_LIMIT, READ_BUF_LIMIT, WRITE_BUF_LIMIT>,
         service: S,
         tls_acceptor: A,
+        rt: R,
     ) -> Self {
+        let date = DateTimeService::new(&rt);
         Self {
             config,
-            date: DateTimeService::new(),
+            date,
             service,
             tls_acceptor,
+            rt,
             _marker: PhantomData,
         }
-    }
-
-    #[cfg(feature = "http2")]
-    pub(crate) fn update_first_request_deadline(&self, timer: core::pin::Pin<&mut KeepAlive>) {
-        let request_dur = self.config.request_head_timeout;
-        let deadline = self.date.get().now() + request_dur;
-        timer.update(deadline);
     }
 
     // keep alive start with timer for `HttpServiceConfig.tls_accept_timeout`.
     // It would be re-used for all following timer operation.
     // This is an optimization for reducing heap allocation of multiple timers.
-    pub(crate) fn keep_alive(&self) -> KeepAlive {
+    pub(crate) fn keep_alive(&self) -> KeepAlive<R::Timer> {
         let accept_dur = self.config.tls_accept_timeout;
         let deadline = self.date.get().now() + accept_dur;
-        KeepAlive::new(deadline)
+        KeepAlive::new(self.rt.timer(deadline))
     }
 }
 
-impl<S, Io, B, A, const HEADER_LIMIT: usize, const READ_BUF_LIMIT: usize, const WRITE_BUF_LIMIT: usize>
-    HttpService<marker::Http, Io, Stream, S, A, HEADER_LIMIT, READ_BUF_LIMIT, WRITE_BUF_LIMIT>
+impl<S, Io, B, A, const HEADER_LIMIT: usize, const READ_BUF_LIMIT: usize, const WRITE_BUF_LIMIT: usize, R>
+    HttpService<marker::Http, Io, Stream, S, A, HEADER_LIMIT, READ_BUF_LIMIT, WRITE_BUF_LIMIT, R>
 where
     S: Service<Request<RequestExt<RequestBody>>, Response = Response<B>>,
     S::Error: fmt::Debug,
     B: Body<Data = Bytes>,
     B::Error: fmt::Debug,
+    R: Runtime,
 {
-    async fn dispatch(
+    async fn dispatch<St>(
         &self,
-        _tls_stream: impl AsVersion + AsyncBufRead + AsyncBufWrite + 'static,
+        io: St,
         _addr: core::net::SocketAddr,
-        mut _timer: core::pin::Pin<&mut KeepAlive>,
-    ) -> Result<(), HttpServiceError<S::Error, B::Error>> {
+    ) -> Result<(), HttpServiceError<S::Error, B::Error>>
+    where
+        A: Service<
+                St,
+                Response: AsVersion + AsyncBufRead + AsyncBufWrite + 'static,
+                Error: Into<HttpServiceError<S::Error, B::Error>>,
+            >,
+    {
+        let mut timer = pin!(self.keep_alive());
+
+        let _tls_stream = self
+            .tls_acceptor
+            .call(io)
+            .timeout(timer.as_mut())
+            .await?
+            .map_err(Into::into)?;
+
         #[allow(unused_mut)]
         let mut version = _tls_stream.as_version();
         #[allow(unused_mut)]
@@ -179,15 +196,13 @@ where
 
         #[cfg(feature = "http2")]
         if self.config.peek_protocol {
+            // TODO: more precise error handling
             let (ver, buf) = super::h2::dispatcher::peek_version(&_tls_stream, BytesMut::new())
-                .timeout(_timer.as_mut())
-                .await
-                // TODO: more precise error handling
-                .map_err(|_| HttpServiceError::Timeout(TimeoutError::TlsAccept))?
-                .map_err(super::h2::Error::Io)?;
+                .timeout(timer.as_mut())
+                .await?;
             version = ver;
             _read_buf = buf;
-        };
+        }
 
         match version {
             #[cfg(feature = "http1")]
@@ -195,7 +210,7 @@ where
                 _tls_stream,
                 _addr,
                 _read_buf,
-                _timer.as_mut(),
+                timer.as_mut(),
                 self.config,
                 &self.service,
                 self.date.get(),
@@ -203,140 +218,94 @@ where
             .await
             .map_err(From::from),
             #[cfg(feature = "http2")]
-            super::http::Version::HTTP_2 => {
-                // update timer to first request timeout.
-                self.update_first_request_deadline(_timer.as_mut());
-
-                super::h2::dispatcher::run(
-                    _tls_stream,
-                    _addr,
-                    _read_buf,
-                    _timer.as_mut(),
-                    &self.service,
-                    self.date.get(),
-                    &self.config,
-                )
-                .await
-                .map_err(super::h2::Error::Io)?;
-
-                Ok(())
-            }
+            super::http::Version::HTTP_2 => super::h2::dispatcher::run(
+                _tls_stream,
+                _addr,
+                _read_buf,
+                timer.as_mut(),
+                &self.service,
+                self.date.get(),
+                &self.config,
+            )
+            .await
+            .map_err(|e| super::h2::Error::Io(e).into()),
             version => Err(HttpServiceError::UnSupportedVersion(version)),
         }
     }
 }
 
 #[cfg(feature = "io-uring")]
-impl<S, B, A, const HEADER_LIMIT: usize, const READ_BUF_LIMIT: usize, const WRITE_BUF_LIMIT: usize> Service<Stream>
-    for HttpService<marker::Http, marker::Uring, Stream, S, A, HEADER_LIMIT, READ_BUF_LIMIT, WRITE_BUF_LIMIT>
+impl<S, B, A, const HEADER_LIMIT: usize, const READ_BUF_LIMIT: usize, const WRITE_BUF_LIMIT: usize, R> Service<Stream>
+    for HttpService<marker::Http, marker::Uring, Stream, S, A, HEADER_LIMIT, READ_BUF_LIMIT, WRITE_BUF_LIMIT, R>
 where
     S: Service<Request<RequestExt<RequestBody>>, Response = Response<B>>,
     S::Error: fmt::Debug,
     A: TlsAccept<HttpServiceError<S::Error, B::Error>>,
     B: Body<Data = Bytes>,
     B::Error: fmt::Debug,
+    R: Runtime,
 {
     type Response = ();
     type Error = HttpServiceError<S::Error, B::Error>;
 
     async fn call(&self, io: Stream) -> Result<Self::Response, Self::Error> {
-        // tls accept timer.
-        let timer = self.keep_alive();
-        let mut timer = pin!(timer);
-
         match io {
             #[cfg(feature = "http3")]
             Stream::Udp(io, addr) => super::h3::Dispatcher::new(io, addr, &self.service)
                 .run()
                 .await
                 .map_err(From::from),
-            Stream::Tcp(io, _addr) => {
+            Stream::Tcp(io, addr) => {
                 let io = xitca_io::net::io_uring::TcpStream::from_std(io);
-                let _tls_stream = self
-                    .tls_acceptor
-                    .call(io)
-                    .timeout(timer.as_mut())
-                    .await
-                    .map_err(|_| HttpServiceError::Timeout(TimeoutError::TlsAccept))?
-                    .map_err(Into::into)?;
-
-                self.dispatch(_tls_stream, _addr, timer.as_mut()).await
+                self.dispatch(io, addr).await
             }
             #[cfg(unix)]
-            Stream::Unix(_io, _) => {
-                let io = xitca_io::net::io_uring::UnixStream::from_std(_io);
-                let _tls_stream = self
-                    .tls_acceptor
-                    .call(io)
-                    .timeout(timer.as_mut())
-                    .await
-                    .map_err(|_| HttpServiceError::Timeout(TimeoutError::TlsAccept))?
-                    .map_err(Into::into)?;
-
-                self.dispatch(_tls_stream, crate::unspecified_socket_addr(), timer.as_mut())
-                    .await
+            Stream::Unix(io, _) => {
+                let io = xitca_io::net::io_uring::UnixStream::from_std(io);
+                self.dispatch(io, crate::unspecified_socket_addr()).await
             }
         }
     }
 }
 
-impl<S, B, A, const HEADER_LIMIT: usize, const READ_BUF_LIMIT: usize, const WRITE_BUF_LIMIT: usize> Service<Stream>
-    for HttpService<marker::Http, marker::Poll, Stream, S, A, HEADER_LIMIT, READ_BUF_LIMIT, WRITE_BUF_LIMIT>
+impl<S, B, A, const HEADER_LIMIT: usize, const READ_BUF_LIMIT: usize, const WRITE_BUF_LIMIT: usize, R> Service<Stream>
+    for HttpService<marker::Http, marker::Poll, Stream, S, A, HEADER_LIMIT, READ_BUF_LIMIT, WRITE_BUF_LIMIT, R>
 where
     S: Service<Request<RequestExt<RequestBody>>, Response = Response<B>>,
     S::Error: fmt::Debug,
     A: TlsAccept<HttpServiceError<S::Error, B::Error>>,
     B: Body<Data = Bytes>,
     B::Error: fmt::Debug,
+    R: Runtime,
 {
     type Response = ();
     type Error = HttpServiceError<S::Error, B::Error>;
 
     async fn call(&self, io: Stream) -> Result<Self::Response, Self::Error> {
-        // tls accept timer.
-        let timer = self.keep_alive();
-        let mut timer = pin!(timer);
-
         match io {
             #[cfg(feature = "http3")]
             Stream::Udp(io, addr) => super::h3::Dispatcher::new(io, addr, &self.service)
                 .run()
                 .await
                 .map_err(From::from),
-            Stream::Tcp(io, _addr) => {
+            Stream::Tcp(io, addr) => {
                 let io = TcpStream::from_std(io).expect("TODO: handle io error");
-                let _tls_stream = self
-                    .tls_acceptor
-                    .call(io)
-                    .timeout(timer.as_mut())
-                    .await
-                    .map_err(|_| HttpServiceError::Timeout(TimeoutError::TlsAccept))?
-                    .map_err(Into::into)?;
-
-                self.dispatch(_tls_stream, _addr, timer.as_mut()).await
+                self.dispatch(io, addr).await
             }
             #[cfg(unix)]
-            Stream::Unix(_io, _) => {
-                let io = xitca_io::net::UnixStream::from_std(_io).expect("TODO: handle io error");
-                let _tls_stream = self
-                    .tls_acceptor
-                    .call(io)
-                    .timeout(timer.as_mut())
-                    .await
-                    .map_err(|_| HttpServiceError::Timeout(TimeoutError::TlsAccept))?
-                    .map_err(Into::into)?;
-
-                self.dispatch(_tls_stream, crate::unspecified_socket_addr(), timer.as_mut())
-                    .await
+            Stream::Unix(io, _) => {
+                let io = xitca_io::net::UnixStream::from_std(io).expect("TODO: handle io error");
+                self.dispatch(io, crate::unspecified_socket_addr()).await
             }
         }
     }
 }
 
-impl<V, Io, St, S, A, const HEADER_LIMIT: usize, const READ_BUF_LIMIT: usize, const WRITE_BUF_LIMIT: usize> ReadyService
-    for HttpService<V, Io, St, S, A, HEADER_LIMIT, READ_BUF_LIMIT, WRITE_BUF_LIMIT>
+impl<V, Io, St, S, A, const HEADER_LIMIT: usize, const READ_BUF_LIMIT: usize, const WRITE_BUF_LIMIT: usize, R>
+    ReadyService for HttpService<V, Io, St, S, A, HEADER_LIMIT, READ_BUF_LIMIT, WRITE_BUF_LIMIT, R>
 where
     S: ReadyService,
+    R: Runtime,
 {
     type Ready = S::Ready;
 

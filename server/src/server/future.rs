@@ -83,9 +83,9 @@ impl ServerFuture {
     /// OS signal or [`ServerHandle::stop`] request is received. The server remains running until
     /// that shutdown future is awaited, which makes it possible to run cleanup logic in between.
     ///
-    /// The shutdown mode is determined by the request that wakes this future. `SIGTERM` and
-    /// [`ServerHandle::stop(true)`] request a graceful shutdown. `SIGINT`, `SIGQUIT`, and
-    /// [`ServerHandle::stop(false)`] request a forceful shutdown.
+    /// The shutdown mode is determined by the request that wakes this future. `SIGTERM`,
+    /// `SIGINT`, `SIGQUIT`, and [`ServerHandle::stop(true)`] request a graceful shutdown.
+    /// [`ServerHandle::stop(false)`] requests a forceful shutdown.
     ///
     /// # Examples
     ///
@@ -172,7 +172,7 @@ impl ServerFuture {
 ///
 /// Awaiting this future returns a [`ServerShutdownFuture`]. The server remains running between
 /// the two futures.
-#[must_use = "ServerWaitFuture must be awaited to receive a shutdown request."]
+#[must_use = "ServerRunFuture must be awaited or consumed with ServerRunFuture::wait to receive a shutdown request."]
 pub struct ServerRunFuture {
     state: ServerRunFutureState,
 }
@@ -196,7 +196,8 @@ impl ServerRunFuture {
         }
     }
 
-    fn handle(&mut self) -> io::Result<ServerHandle> {
+    /// Obtain a handle to control the running server.
+    pub fn handle(&mut self) -> io::Result<ServerHandle> {
         match &mut self.state {
             ServerRunFutureState::Init { server, .. } => Ok(ServerHandle {
                 tx: server.tx_cmd.clone(),
@@ -208,11 +209,12 @@ impl ServerRunFuture {
                 ServerRunFutureState::Error(error) => Err(error),
                 _ => unreachable!(),
             },
-            ServerRunFutureState::Finished => panic!("ServerWaitFuture used after finished"),
+            ServerRunFutureState::Finished => panic!("ServerRunFuture used after finished"),
         }
     }
 
-    fn wait(self) -> io::Result<ServerShutdownFuture> {
+    /// Block the current thread until a shutdown signal or [`ServerHandle::stop`] request arrives.
+    pub fn wait(self) -> io::Result<ServerShutdownFuture> {
         match self.state {
             ServerRunFutureState::Init {
                 mut server,
@@ -247,7 +249,7 @@ impl ServerRunFuture {
                 let ServerSignalFuture { server, .. } = server_fut;
                 Ok(ServerShutdownFuture::new(server, cmd))
             }
-            ServerRunFutureState::Running(..) => panic!("ServerWaitFuture is already polled."),
+            ServerRunFutureState::Running(..) => panic!("ServerRunFuture is already polled."),
             ServerRunFutureState::Error(error) => Err(error),
             ServerRunFutureState::Finished => unreachable!(),
         }
@@ -285,16 +287,16 @@ impl Future for ServerRunFuture {
                 ServerRunFutureState::Error(error) => Poll::Ready(Err(error)),
                 _ => unreachable!(),
             },
-            ServerRunFutureState::Finished => unreachable!("ServerWaitFuture polled after finish"),
+            ServerRunFutureState::Finished => unreachable!("ServerRunFuture polled after finish"),
         }
     }
 }
 
 /// Future that performs the server shutdown after a shutdown request has been received.
 ///
-/// This future owns the server after [`ServerWaitFuture`] resolves. The server remains running
-/// until this future is awaited.
-#[must_use = "ServerShutdownFuture must be awaited to shut down the server."]
+/// This future owns the server after [`ServerRunFuture`] resolves. The server remains running
+/// until this future is awaited or [`ServerShutdownFuture::shutdown`] is called.
+#[must_use = "ServerShutdownFuture must be awaited or consumed with ServerShutdownFuture::shutdown to shut down the server."]
 pub struct ServerShutdownFuture {
     server: Option<Server>,
     graceful: bool,
@@ -308,7 +310,12 @@ impl ServerShutdownFuture {
         }
     }
 
-    fn shutdown(&mut self) {
+    /// Perform the server shutdown synchronously on the current thread.
+    pub fn shutdown(mut self) {
+        self._shutdown();
+    }
+
+    fn _shutdown(&mut self) {
         self.server
             .take()
             .expect("ServerShutdownFuture polled after finish")
@@ -320,7 +327,7 @@ impl Future for ServerShutdownFuture {
     type Output = io::Result<()>;
 
     fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
-        self.get_mut().shutdown();
+        self.get_mut()._shutdown();
         Poll::Ready(Ok(()))
     }
 }
@@ -344,8 +351,7 @@ impl ServerSignalFuture {
             if let Poll::Ready(sig) = Pin::new(signals).poll(cx) {
                 tracing::info!("Signal {:?} received.", sig);
                 let cmd = match sig {
-                    Signal::Int | Signal::Quit => Command::ForceStop,
-                    Signal::Term => Command::GracefulStop,
+                    Signal::Int | Signal::Quit | Signal::Term => Command::GracefulStop,
                     // Remove signal listening and keep Server running when
                     // terminal closed which xitca-server process belong.
                     Signal::Hup => {

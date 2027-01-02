@@ -309,7 +309,7 @@
 mod app;
 mod context;
 #[cfg(feature = "__server")]
-mod server;
+pub mod server;
 
 pub mod body;
 pub mod error;

@@ -10,7 +10,7 @@ mod worker;
 pub mod net;
 
 pub use builder::Builder;
-pub use server::{ServerFuture, ServerHandle};
+pub use server::{ServerFuture, ServerHandle, ServerRunFuture, ServerShutdownFuture};
 
 #[cfg(all(not(target_os = "linux"), feature = "io-uring"))]
 compile_error!("io_uring can only be used on linux system");

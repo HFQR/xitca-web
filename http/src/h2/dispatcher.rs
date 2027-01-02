@@ -5,7 +5,6 @@ use core::{
     net::SocketAddr,
     pin::{Pin, pin},
     task::{Context, Poll, ready},
-    time::Duration,
 };
 
 use std::{io, net::Shutdown, rc::Rc};
@@ -28,6 +27,7 @@ use crate::{
         Extension, HeaderMap, Method, Request, RequestExt, Response, Version,
         header::{CONTENT_LENGTH, DATE},
     },
+    runtime::Timer,
     util::{
         futures::Queue,
         timer::{KeepAlive, Timeout},
@@ -250,13 +250,10 @@ where
 /// the connection speaks HTTP/2.  Returns `(version, buf)` where `buf` contains
 /// all bytes read so far (unconsumed) so the caller can forward them to the
 /// chosen dispatcher.
-pub(crate) async fn peek_version(
-    io: &(impl AsyncBufRead + AsyncBufWrite),
-    buf: BytesMut,
-) -> io::Result<(Version, BytesMut)> {
+pub(crate) async fn peek_version(io: &(impl AsyncBufRead + AsyncBufWrite), buf: BytesMut) -> (Version, BytesMut) {
     let (read_buf, res) = prefix_check::<4096>(buf, io).await;
     let version = if res.is_ok() { Version::HTTP_2 } else { Version::HTTP_11 };
-    Ok((version, read_buf))
+    (version, read_buf)
 }
 
 pub(crate) async fn run<
@@ -265,6 +262,7 @@ pub(crate) async fn run<
     ReqB,
     ResB,
     ResBE,
+    T,
     const HEADER_LIMIT: usize,
     const READ_BUF_LIMIT: usize,
     const WRITE_BUF_LIMIT: usize,
@@ -272,7 +270,7 @@ pub(crate) async fn run<
     io: Io,
     addr: SocketAddr,
     read_buf: BytesMut,
-    mut ka: Pin<&mut KeepAlive>,
+    mut ka: Pin<&mut KeepAlive<T>>,
     service: &S,
     date: &DateTimeHandle,
     config: &HttpServiceConfig<HEADER_LIMIT, READ_BUF_LIMIT, WRITE_BUF_LIMIT>,
@@ -284,6 +282,7 @@ where
     S::Error: fmt::Debug,
     ResB: Body<Data = Bytes, Error = ResBE>,
     ResBE: fmt::Debug,
+    T: Timer,
 {
     let mut settings = settings::Settings::default();
 
@@ -296,7 +295,9 @@ where
     let max_frame_size = config.h2_max_frame_size as usize;
     let max_header_list_size = config.h2_max_header_list_size as usize;
 
-    let mut read_buf = handshake::<READ_BUF_LIMIT>(&io, read_buf, ka.as_mut()).await?;
+    ka.as_mut().update(date.now() + config.request_head_timeout);
+
+    let mut read_buf = handshake::<READ_BUF_LIMIT, _>(&io, read_buf, ka.as_mut()).await?;
     let mut write_buf = BytesMut::new();
 
     let flow = FlowControl::new(&settings);
@@ -309,7 +310,7 @@ where
 
     flow.borrow_mut().init(settings);
 
-    let res = {
+    {
         let mut read_task = pin!(read_io::<READ_BUF_LIMIT>(read_buf, &io));
 
         let mut write_task = pin!(async {
@@ -332,8 +333,11 @@ where
             match read_task
                 .as_mut()
                 .select(async {
-                    while let Ok::<_, ()>(()) = queue.next().await {}
-                    // error case means connection going away. enter shutdown
+                    while !ctx.flow.borrow().is_go_away() || !queue.is_empty() {
+                        let Ok::<_, ()>(()) = queue.next().await else {
+                            break;
+                        };
+                    }
                 })
                 .select(write_task.as_mut())
                 .select(ping_pong.tick())
@@ -420,15 +424,13 @@ where
             }
         })
         .await
-    };
-
-    lingering_read(&io, ka, date).await?;
+    }?;
 
     // Send FIN so the peer sees a clean connection
     // close rather than RST (RFC 9113 §6.8).
     let _ = io.shutdown(Shutdown::Write).await;
 
-    res
+    Ok(())
 }
 
 enum ShutDown {
@@ -468,30 +470,6 @@ async fn prefix_check<const LIMIT: usize>(
     (read_buf, res)
 }
 
-#[cold]
-#[inline(never)]
-async fn lingering_read(io: &impl AsyncBufRead, mut ka: Pin<&mut KeepAlive>, date: &DateTimeHandle) -> io::Result<()> {
-    ka.as_mut().update(date.now() + Duration::from_secs(5));
-    ka.as_mut().reset();
-
-    let mut read_buf = BytesMut::with_capacity(4096);
-
-    loop {
-        read_buf.clear();
-
-        match io.read(read_buf).timeout(ka.as_mut()).await {
-            Ok((res, buf)) => {
-                read_buf = buf;
-
-                if res? == 0 {
-                    return Ok(());
-                }
-            }
-            Err(_) => return Ok(()),
-        }
-    }
-}
-
 type BoxedFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
 // Perform the HTTP/2 connection handshake: validate the client preface,
@@ -499,22 +477,20 @@ type BoxedFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 // consumed) and the write buffer (ready for reuse).
 #[cold]
 #[inline(never)]
-fn handshake<'a, const LIMIT: usize>(
+fn handshake<'a, const LIMIT: usize, T>(
     io: &'a (impl AsyncBufRead + AsyncBufWrite),
     buf: BytesMut,
-    timer: Pin<&'a mut KeepAlive>,
-) -> BoxedFuture<'a, io::Result<BytesMut>> {
+    timer: Pin<&'a mut KeepAlive<T>>,
+) -> BoxedFuture<'a, io::Result<BytesMut>>
+where
+    T: Timer,
+{
     Box::pin(async move {
-        async {
-            // No cap during preface: the buffer is tiny and always fully drained.
-            let (mut read_buf, res) = prefix_check::<LIMIT>(buf, io).await;
-            res.map(|_| {
-                read_buf.advance(PREFACE.len());
-                read_buf
-            })
-        }
-        .timeout(timer)
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "h2 handshake timeout"))?
+        // No cap during preface: the buffer is tiny and always fully drained.
+        let (mut read_buf, res) = prefix_check::<LIMIT>(buf, io).timeout(timer).await?;
+        res.map(|_| {
+            read_buf.advance(PREFACE.len());
+            read_buf
+        })
     })
 }

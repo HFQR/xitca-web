@@ -1,8 +1,13 @@
-use std::{ops::Deref, sync::Arc, sync::RwLock, time::Duration};
+use core::{ops::Deref, time::Duration};
+
+use std::{
+    sync::{Arc, RwLock},
+    time::Instant,
+};
 
 use tokio::{
     task::{JoinHandle, spawn},
-    time::{Instant, interval},
+    time::interval,
 };
 use xitca_http::{
     date::{DateTime, DateTimeState},

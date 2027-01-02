@@ -2,7 +2,10 @@ mod future;
 mod handle;
 mod service;
 
-pub use self::{future::ServerFuture, handle::ServerHandle};
+pub use self::{
+    future::{ServerFuture, ServerRunFuture, ServerShutdownFuture},
+    handle::ServerHandle,
+};
 
 pub(crate) use self::service::{IntoServiceObj, ServiceObj};
 
@@ -28,6 +31,14 @@ pub struct Server {
     rx_cmd: UnboundedReceiver<Command>,
     rt: Option<Runtime>,
     worker_join_handles: Vec<thread::JoinHandle<io::Result<()>>>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_background();
+        }
+    }
 }
 
 impl Server {

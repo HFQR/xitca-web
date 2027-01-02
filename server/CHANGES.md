@@ -1,8 +1,10 @@
 # unreleased 0.8.0
 ## Add
-- add `ServerFuture::run_to_shutdown` and `ServerShutDownFuture::shutdown` methods
+- add `ServerFuture::run_to_shutdown`, `ServerRunFuture::{handle, wait}`, and `ServerShutdownFuture::shutdown`
 
 ## Change
+- treat `SIGINT` and `SIGQUIT` OS signals as graceful shutdown alongside `SIGTERM`
+- update default `Builder::shutdown_timeout` to `75s`
 - update `xitca-io` to `0.7.0`
 
 # 0.7.0

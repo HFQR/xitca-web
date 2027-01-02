@@ -4,5 +4,5 @@ pub mod middleware;
 pub mod service;
 
 pub(crate) mod futures;
-#[cfg(feature = "runtime")]
+#[cfg(any(test, feature = "runtime"))]
 pub(crate) mod timer;

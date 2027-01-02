@@ -46,9 +46,9 @@ impl HttpServiceConfig {
     pub const fn new() -> Self {
         Self {
             vectored_write: true,
-            keep_alive_timeout: Duration::from_secs(5),
-            request_head_timeout: Duration::from_secs(5),
-            tls_accept_timeout: Duration::from_secs(3),
+            keep_alive_timeout: Duration::from_secs(75),
+            request_head_timeout: Duration::from_secs(65),
+            tls_accept_timeout: Duration::from_secs(15),
             peek_protocol: false,
             h2_max_concurrent_streams: 256,
             h2_initial_window_size: 65_535,

@@ -1,8 +1,11 @@
 # unreleased 0.9.0
 ## Add
-- add `HttpServer::shutdown_timeout` to configure how long workers wait for in-flight requests during graceful shutdown
+- add `HttpServer::shutdown_timeout` to configure how long workers wait for in-flight requests during graceful shutdown (default `75s`)
+- export `server` module with `server::ServerFuture` and `server::ServerHandle`. `server::ServerFuture` supports `handle`, `wait` and `.await`
 
 ## Change
+- `HttpServer::run` returns `server::ServerFuture` instead of `xitca_server::ServerFuture`. `xitca_server::ServerFuture::run_to_shutdown` is not available through it
+- graceful shutdown closes idle keep-alive connections and sends `GOAWAY` to HTTP/2 connections instead of waiting for keep-alive to expire
 - update `xitca-http` to `0.10.0`
 - update `xitca-io` to `0.7.0`
 - update `xitca-server` to `0.8.0`

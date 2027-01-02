@@ -35,6 +35,7 @@ where
         match *self {
             Self::Ignored => f.write_str("Error detail is ignored."),
             Self::Service(ref e) => fmt::Debug::fmt(e, f),
+            Self::Timeout(TimeoutError::Cancel) => f.write_str("Timer is cancelled"),
             Self::Timeout(ref timeout) => write!(f, "{timeout:?} is timed out"),
             Self::UnSupportedVersion(ref protocol) => write!(f, "Protocol: {protocol:?} is not supported"),
             Self::Body(ref e) => fmt::Debug::fmt(e, f),
@@ -60,10 +61,11 @@ where
     }
 }
 
-/// time out error from async task that run for too long.
+/// time out error from async task that run for too long or cancelled.
 #[derive(Debug)]
 pub enum TimeoutError {
     TlsAccept,
+    Cancel,
 }
 
 impl<S, B> From<()> for HttpServiceError<S, B> {

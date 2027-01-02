@@ -4,25 +4,30 @@ use std::io;
 
 use crate::{
     date::{DateTime, DateTimeHandle},
-    util::timer::KeepAlive,
+    runtime::Timer,
+    util::timer::{KeepAlive, TimeoutState},
 };
 
-use super::flow::FlowControlLock;
+use super::{
+    flow::{Error, FlowControlLock},
+    frame::reason::Reason,
+};
 
-pub(crate) struct PingPong<'a> {
-    timer: Pin<&'a mut KeepAlive>,
+pub(crate) struct PingPong<'a, T> {
+    timer: Pin<&'a mut KeepAlive<T>>,
     flow: &'a FlowControlLock,
     date: &'a DateTimeHandle,
     ka_dur: Duration,
 }
 
-impl<'a> PingPong<'a> {
+impl<'a, T: Timer> PingPong<'a, T> {
     pub(crate) fn new(
-        timer: Pin<&'a mut KeepAlive>,
+        mut timer: Pin<&'a mut KeepAlive<T>>,
         flow: &'a FlowControlLock,
         date: &'a DateTimeHandle,
         ka_dur: Duration,
     ) -> Self {
+        timer.as_mut().update(date.now() + ka_dur);
         Self {
             timer,
             flow,
@@ -32,11 +37,15 @@ impl<'a> PingPong<'a> {
     }
 
     pub(crate) async fn tick(&mut self) -> io::Result<()> {
-        self.timer.as_mut().await;
-
-        self.flow.borrow_mut().try_set_pending_ping()?;
-
-        self.timer.as_mut().update(self.date.now() + self.ka_dur);
+        match self.timer.as_mut().await {
+            TimeoutState::Expired => {
+                self.flow.borrow_mut().try_set_pending_ping()?;
+                self.timer.as_mut().update(self.date.now() + self.ka_dur);
+            }
+            TimeoutState::Cancel => {
+                self.flow.borrow_mut().go_away(Error::GoAway(Reason::NO_ERROR));
+            }
+        }
 
         Ok(())
     }
