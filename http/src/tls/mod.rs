@@ -15,30 +15,36 @@ mod error;
 
 pub use error::TlsError;
 
-use xitca_service::Service;
+#[cfg(feature = "runtime")]
+pub use noop::*;
 
-// TODO: remove this allow
-#[allow(dead_code)]
-/// A NoOp Tls Acceptor pass through input Stream type.
-#[derive(Copy, Clone)]
-pub struct NoOpTlsAcceptorBuilder;
+#[cfg(feature = "runtime")]
+mod noop {
+    use xitca_service::Service;
 
-impl Service for NoOpTlsAcceptorBuilder {
-    type Response = NoOpTlsAcceptorService;
-    type Error = TlsError;
+    use super::TlsError;
 
-    async fn call(&self, _: ()) -> Result<Self::Response, Self::Error> {
-        Ok(NoOpTlsAcceptorService)
+    /// A NoOp Tls Acceptor pass through input Stream type.
+    #[derive(Copy, Clone)]
+    pub struct NoOpTlsAcceptorBuilder;
+
+    impl Service for NoOpTlsAcceptorBuilder {
+        type Response = NoOpTlsAcceptorService;
+        type Error = TlsError;
+
+        async fn call(&self, _: ()) -> Result<Self::Response, Self::Error> {
+            Ok(NoOpTlsAcceptorService)
+        }
     }
-}
 
-pub struct NoOpTlsAcceptorService;
+    pub struct NoOpTlsAcceptorService;
 
-impl<St> Service<St> for NoOpTlsAcceptorService {
-    type Response = St;
-    type Error = TlsError;
+    impl<St> Service<St> for NoOpTlsAcceptorService {
+        type Response = St;
+        type Error = TlsError;
 
-    async fn call(&self, io: St) -> Result<Self::Response, Self::Error> {
-        Ok(io)
+        async fn call(&self, io: St) -> Result<Self::Response, Self::Error> {
+            Ok(io)
+        }
     }
 }

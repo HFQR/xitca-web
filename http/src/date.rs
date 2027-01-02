@@ -1,18 +1,7 @@
 //! low resolution async date time for reduced syscall for generating http date time.
 
-use core::{
-    cell::RefCell,
-    fmt::{self, Write},
-    ops::Deref,
-    time::Duration,
-};
-
-use std::{rc::Rc, time::SystemTime};
-
-use tokio::{
-    task::JoinHandle,
-    time::{Instant, interval},
-};
+use core::fmt::{self, Write};
+use std::time::{Instant, SystemTime};
 
 use crate::http::header::HeaderValue;
 
@@ -127,50 +116,94 @@ pub trait DateTime {
     fn now(&self) -> Instant;
 }
 
-/// Struct with Date update periodically at 500 milliseconds interval.
-pub struct DateTimeService {
-    state: Rc<RefCell<DateTimeState>>,
-    handle: JoinHandle<()>,
-}
+#[cfg(feature = "http2")]
+pub(crate) use self::service::DateTimeHandle;
+#[cfg(any(test, feature = "runtime"))]
+pub(crate) use self::service::DateTimeService;
 
-impl Drop for DateTimeService {
-    fn drop(&mut self) {
-        // stop the timer update async task on drop.
-        self.handle.abort();
-    }
-}
+#[cfg(any(test, feature = "runtime"))]
+mod service {
+    use core::{cell::RefCell, future::poll_fn, pin::pin, time::Duration};
+    use std::{rc::Rc, time::Instant};
 
-impl Default for DateTimeService {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+    use crate::{
+        http::header::HeaderValue,
+        runtime::{Runtime, TaskHandle, Timer},
+    };
 
-impl DateTimeService {
-    pub fn new() -> Self {
-        // shared date and timer for Date and update async task.
-        let state = Rc::new(RefCell::new(DateTimeState::default()));
-        let state_clone = Rc::clone(&state);
-        // spawn an async task sleep for 1 sec and update date in a loop.
-        // handle is used to stop the task on Date drop.
-        let handle = tokio::task::spawn_local(async move {
-            let mut interval = interval(Duration::from_millis(500));
-            loop {
-                let _ = interval.tick().await;
-                *state_clone.borrow_mut() = DateTimeState::default();
-            }
-        });
+    use super::{DateTime, DateTimeState};
 
-        Self { state, handle }
+    /// Struct with Date update periodically at 500 milliseconds interval.
+    pub(crate) struct DateTimeService<H: TaskHandle> {
+        state: Rc<DateTimeHandle>,
+        handle: H,
     }
 
-    #[inline]
-    pub fn get(&self) -> &DateTimeHandle {
-        self.state.deref()
+    impl<H: TaskHandle> Drop for DateTimeService<H> {
+        fn drop(&mut self) {
+            // stop the timer update async task on drop.
+            self.handle.abort();
+        }
+    }
+
+    impl<H: TaskHandle> DateTimeService<H> {
+        pub(crate) fn new<R>(rt: &R) -> Self
+        where
+            R: Runtime<TaskHandle = H>,
+        {
+            const INTERVAL: Duration = Duration::from_millis(500);
+
+            let state = DateTimeState::default();
+            let timer = rt.timer(state.now + INTERVAL);
+            let state = Rc::new(RefCell::new(state));
+            let state2 = Rc::clone(&state);
+
+            let handle = rt.spawn_local(async move {
+                let mut timer = pin!(timer);
+                loop {
+                    poll_fn(|cx| timer.as_mut().poll_expire(cx)).await;
+                    let next = DateTimeState::default();
+                    timer.as_mut().reset(next.now + INTERVAL);
+                    *state2.borrow_mut() = next;
+                }
+            });
+
+            Self { state, handle }
+        }
+
+        #[inline]
+        pub(crate) fn get(&self) -> &DateTimeHandle {
+            &self.state
+        }
+    }
+
+    pub(crate) type DateTimeHandle = RefCell<DateTimeState>;
+
+    impl DateTime for DateTimeHandle {
+        #[inline]
+        fn with_date<F, O>(&self, f: F) -> O
+        where
+            F: FnOnce(&[u8]) -> O,
+        {
+            let date = self.borrow();
+            f(&date.date[..])
+        }
+
+        #[inline]
+        fn with_date_header<F, O>(&self, f: F) -> O
+        where
+            F: FnOnce(&HeaderValue) -> O,
+        {
+            let date = self.borrow();
+            f(&date.date_header)
+        }
+
+        #[inline(always)]
+        fn now(&self) -> Instant {
+            self.borrow().now
+        }
     }
 }
-
-pub(crate) type DateTimeHandle = RefCell<DateTimeState>;
 
 /// struct contains byte representation of [HttpDate] and [Instant].
 #[derive(Clone)]
@@ -197,32 +230,6 @@ impl Write for DateTimeState {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         self.date[..].copy_from_slice(s.as_bytes());
         Ok(())
-    }
-}
-
-impl DateTime for DateTimeHandle {
-    // TODO: remove this allow
-    #[inline]
-    fn with_date<F, O>(&self, f: F) -> O
-    where
-        F: FnOnce(&[u8]) -> O,
-    {
-        let date = self.borrow();
-        f(&date.date[..])
-    }
-
-    #[inline]
-    fn with_date_header<F, O>(&self, f: F) -> O
-    where
-        F: FnOnce(&HeaderValue) -> O,
-    {
-        let date = self.borrow();
-        f(&date.date_header)
-    }
-
-    #[inline(always)]
-    fn now(&self) -> Instant {
-        self.borrow().now
     }
 }
 

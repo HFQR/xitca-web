@@ -42,7 +42,7 @@ impl Builder {
             listeners: HashMap::new(),
             factories: HashMap::new(),
             enable_signal: true,
-            shutdown_timeout: Duration::from_secs(30),
+            shutdown_timeout: Duration::from_secs(75),
             on_worker_start: Box::new(|| Box::pin(async {})),
             backlog: 2048,
         }
@@ -105,7 +105,7 @@ impl Builder {
     /// After receiving a stop signal, workers have this much time to finish serving requests.
     /// Workers still alive after the timeout are force dropped.
     ///
-    /// By default shutdown timeout sets to 30 seconds.
+    /// By default shutdown timeout sets to 75 seconds.
     pub fn shutdown_timeout(mut self, secs: u64) -> Self {
         self.shutdown_timeout = Duration::from_secs(secs);
         self

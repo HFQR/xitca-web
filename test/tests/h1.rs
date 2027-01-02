@@ -247,9 +247,9 @@ async fn h1_keepalive() -> Result<(), Error> {
         }
     }
 
-    // default h1 keep alive is 5 seconds.
-    // If test_server has a different setting this must be changed accordingly.
-    tokio::time::sleep(Duration::from_secs(7)).await;
+    // test_h1_server sets h1 keep alive to 1 second.
+    // If test_h1_server has a different setting this must be changed accordingly.
+    tokio::time::sleep(Duration::from_secs(2)).await;
 
     // Due to platform difference this block may success or not.
     // Either way it can not get a response from server as it has already close
@@ -291,6 +291,7 @@ async fn h1_truncated_post_body_does_not_panic() -> Result<(), Error> {
     let res = c.get(&server_url).version(Version::HTTP_11).send().await?;
     assert_eq!(res.status().as_u16(), 200);
     assert_eq!(res.string().await?, "GET Response");
+    drop(c);
 
     handle.try_handle()?.stop(true);
     handle.await?;
@@ -321,6 +322,7 @@ async fn h1_chunked_client_post() -> Result<(), Error> {
         .await?;
     assert_eq!(res.status().as_u16(), 200);
     assert_eq!(res.string().await?, "hello chunked");
+    drop(c);
 
     handle.try_handle()?.stop(true);
     handle.await?;

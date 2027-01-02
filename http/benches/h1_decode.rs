@@ -1,7 +1,6 @@
-use std::hint::black_box;
+use std::{hint::black_box, time::Instant};
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use tokio::time::Instant;
 use xitca_http::{bytes::BytesMut, date::DateTime, h1::proto::context::Context};
 
 struct DT([u8; DT::DATE_SIZE_HINT]);

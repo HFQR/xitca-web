@@ -64,13 +64,14 @@ pub(crate) struct FlowControl {
     /// Counts both peer-initiated RST_STREAM and server-generated RST_STREAM
     /// in response to client protocol errors within a time window.
     reset_counter: ResetCounter,
-    /// Highest accepted client stream id, with explicit lifecycle: while
+    /// Highest seen client stream id, with explicit lifecycle: while
     /// `Incrementable` it advances on each new HEADERS; once GOAWAY is
-    /// queued it transitions to `Saturated` and is frozen, which both
-    /// causes new-stream HEADERS to be silently dropped (RFC 9113 §6.8)
-    /// and signals the dispatcher's main loop that the graceful drain
-    /// can terminate when the in-flight queue empties.
+    /// queued it transitions to `GoAway`, causing new-stream HEADERS to be
+    /// silently dropped (RFC 9113 §6.8) and signaling the dispatcher's main
+    /// loop that the graceful drain can terminate when the in-flight queue
+    /// empties.
     last_stream_id: LastStreamId,
+    idle_id: Option<StreamId>,
     encode: EncodeContext,
     /// Shared slab backing all per-stream recv frame deques, avoiding
     /// per-stream `VecDeque` allocations.
@@ -102,6 +103,7 @@ impl FlowControl {
             stream_map: HashMap::with_capacity_and_hasher(max_concurrent_streams, NoHashBuilder::default()),
             reset_counter: ResetCounter::new(Self::RESET_MAX, Self::RESET_WINDOW),
             last_stream_id: LastStreamId::new(),
+            idle_id: Some(StreamId::ZERO),
             encode: EncodeContext::new(),
             frame_buf: FrameBuffer::new(),
         }
@@ -446,6 +448,10 @@ impl FlowControl {
             .try_set_reset(StreamError::InternalError);
     }
 
+    pub(crate) fn is_go_away(&self) -> bool {
+        self.last_stream_id.is_go_away()
+    }
+
     #[cold]
     #[inline(never)]
     pub(crate) fn go_away(&mut self, err: Error) -> bool {
@@ -503,7 +509,18 @@ impl FlowControl {
     }
 
     pub(super) fn try_set_pending_ping(&mut self) -> io::Result<()> {
-        self.encode.try_set_pending_ping()
+        let curr = match self.last_stream_id {
+            LastStreamId::Incrementable(id) if self.stream_map.is_empty() => Some(id),
+            _ => None,
+        };
+
+        match mem::replace(&mut self.idle_id, curr) {
+            Some(id) if curr == Some(id) => {
+                self.go_away(Error::GoAway(Reason::NO_ERROR));
+                Ok(())
+            }
+            _ => self.encode.try_set_pending_ping(),
+        }
     }
 
     fn try_tick_reset(&mut self) -> Result<(), Error> {

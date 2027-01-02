@@ -56,7 +56,12 @@ where
     B: Body<Data = Bytes> + 'static,
     B::Error: fmt::Debug + 'static,
 {
-    let builder = HttpServiceBuilder::h1();
+    let builder = HttpServiceBuilder::h1().config(
+        HttpServiceConfig::new()
+            .keep_alive_timeout(Duration::from_secs(1))
+            .request_head_timeout(Duration::from_secs(5))
+            .tls_accept_timeout(Duration::from_secs(1)),
+    );
 
     #[cfg(feature = "io-uring")]
     let builder = builder.io_uring();

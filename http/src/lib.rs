@@ -6,6 +6,8 @@
 //!
 //! # Examples
 //! ```no_run
+//! # #[cfg(feature = "runtime")]
+//! # fn main() -> std::io::Result<()> {
 //! use std::convert::Infallible;
 //!
 //! use xitca_http::{
@@ -16,7 +18,6 @@
 //! };
 //! use xitca_service::{fn_service, Service, ServiceExt};
 //!
-//! # fn main() -> std::io::Result<()> {
 //! // xitca-http has to run inside a tcp/udp server.
 //! xitca_server::Builder::new()
 //!     // create http service with given name, socket address and service logic.
@@ -32,6 +33,8 @@
 //!     .build()
 //! # ; Ok(())
 //! # }
+//! # #[cfg(not(feature = "runtime"))]
+//! # fn main() {}
 //! ```
 
 #![forbid(unsafe_code)]
@@ -47,12 +50,12 @@ mod version;
 
 pub mod body;
 pub mod config;
+pub mod date;
 pub mod error;
 pub mod http;
+pub mod runtime;
 pub mod util;
 
-#[cfg(feature = "runtime")]
-pub mod date;
 #[cfg(feature = "http1")]
 pub mod h1;
 #[cfg(feature = "http2")]

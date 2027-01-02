@@ -7,7 +7,7 @@ use core::{
     time::Duration,
 };
 
-use std::net::Shutdown;
+use std::{net::Shutdown, time::Instant};
 
 use tracing::trace;
 use xitca_io::io::{AsyncBufRead, AsyncBufWrite};
@@ -21,7 +21,8 @@ use crate::{
     date::DateTime,
     h1::error::Error,
     http::{StatusCode, response::Response},
-    util::timer::{KeepAlive, Timeout},
+    runtime::Timer as RuntimeTimer,
+    util::timer::{KeepAlive, Timeout, TimeoutState},
 };
 
 use super::{
@@ -33,33 +34,34 @@ use super::{
 type ExtRequest<B> = crate::http::Request<crate::http::RequestExt<B>>;
 
 /// Http/1 dispatcher
-pub struct Dispatcher<'a, Io, S, ReqB, D, const H_LIMIT: usize, const R_LIMIT: usize, const W_LIMIT: usize> {
+pub(crate) struct Dispatcher<'a, Io, S, ReqB, D, T, const H_LIMIT: usize, const R_LIMIT: usize, const W_LIMIT: usize> {
     io: SharedIo<Io>,
-    timer: Timer<'a>,
+    timer: Timer<'a, T>,
     ctx: Context<'a, D, H_LIMIT>,
     service: &'a S,
     _phantom: PhantomData<ReqB>,
 }
 
-impl<'a, Io, S, ReqB, ResB, BE, D, const H_LIMIT: usize, const R_LIMIT: usize, const W_LIMIT: usize>
-    Dispatcher<'a, Io, S, ReqB, D, H_LIMIT, R_LIMIT, W_LIMIT>
+impl<'a, Io, S, ReqB, ResB, BE, D, T, const H_LIMIT: usize, const R_LIMIT: usize, const W_LIMIT: usize>
+    Dispatcher<'a, Io, S, ReqB, D, T, H_LIMIT, R_LIMIT, W_LIMIT>
 where
     Io: AsyncBufRead + AsyncBufWrite + 'static,
     S: Service<ExtRequest<ReqB>, Response = Response<ResB>>,
     ReqB: From<RequestBody>,
     ResB: Body<Data = Bytes, Error = BE>,
     D: DateTime,
+    T: RuntimeTimer,
 {
-    pub async fn run(
+    pub(crate) async fn run(
         io: Io,
         addr: SocketAddr,
         read_buf: BytesMut,
-        timer: Pin<&'a mut KeepAlive>,
+        timer: Pin<&'a mut KeepAlive<T>>,
         config: HttpServiceConfig<H_LIMIT, R_LIMIT, W_LIMIT>,
         service: &'a S,
         date: &'a D,
     ) -> Result<(), Error<S::Error, BE>> {
-        let mut dispatcher = Dispatcher::<_, _, _, _, H_LIMIT, R_LIMIT, W_LIMIT> {
+        let mut dispatcher = Dispatcher::<_, _, _, _, _, H_LIMIT, R_LIMIT, W_LIMIT> {
             io: SharedIo::new(io),
             timer: Timer::new(timer, config.keep_alive_timeout, config.request_head_timeout),
             ctx: Context::with_addr(addr, date),
@@ -98,7 +100,8 @@ where
                         break Ok(());
                     }
                 }
-                Err(_) => break Err(dispatcher.timer.map_to_err()),
+                Err(TimeoutState::Expired) => break Err(dispatcher.timer.map_to_err()),
+                Err(TimeoutState::Cancel) => break Ok(()),
             }
         };
 
@@ -229,15 +232,15 @@ enum TimerState {
     Throttle,
 }
 
-struct Timer<'a> {
-    timer: Pin<&'a mut KeepAlive>,
+struct Timer<'a, T> {
+    timer: Pin<&'a mut KeepAlive<T>>,
     state: TimerState,
     ka_dur: Duration,
     req_dur: Duration,
 }
 
-impl<'a> Timer<'a> {
-    fn new(timer: Pin<&'a mut KeepAlive>, ka_dur: Duration, req_dur: Duration) -> Self {
+impl<'a, T: RuntimeTimer> Timer<'a, T> {
+    fn new(timer: Pin<&'a mut KeepAlive<T>>, ka_dur: Duration, req_dur: Duration) -> Self {
         Self {
             timer,
             state: TimerState::Idle,
@@ -250,12 +253,12 @@ impl<'a> Timer<'a> {
         self.state = TimerState::Idle;
     }
 
-    fn get(&mut self) -> Pin<&mut KeepAlive> {
+    fn get(&mut self) -> Pin<&mut KeepAlive<T>> {
         self.timer.as_mut()
     }
 
     // update timer with a given base instant value. the final deadline is calculated base on it.
-    fn update(&mut self, now: tokio::time::Instant) {
+    fn update(&mut self, now: Instant) {
         let dur = match self.state {
             TimerState::Idle => {
                 self.state = TimerState::Wait;

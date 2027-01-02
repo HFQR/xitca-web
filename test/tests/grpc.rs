@@ -125,7 +125,7 @@ async fn read_first_echo(mut stream: GrpcStreamRequest) -> Result<GrpcStreamResp
 
 // -- test server --
 
-fn test_grpc_server() -> Result<(String, xitca_server::ServerFuture), Error> {
+fn test_grpc_server() -> Result<(String, xitca_web::server::ServerFuture), Error> {
     let lst = TcpListener::bind("127.0.0.1:0")?;
     let addr = lst.local_addr()?;
     let url_base = format!("http://{}:{}", addr.ip(), addr.port());
